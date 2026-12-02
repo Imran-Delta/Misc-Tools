@@ -1,0 +1,113 @@
+# Builds the Rust UDP engine (UDP_Rust) for every target udp.py can use,
+# tests it, and publishes a release.
+# udp.py --bin get downloads rsys-udp-<os>-<arch>[.exe] from the latest release and checks it against SHA256SUMS.
+# Lives on main only (GitHub needs it there for the Run workflow button).
+# Runs on any push to main that touches UDP_Rust/, and by hand: Actions > udp-engine > Run workflow.
+# Linux binaries are static (musl) so the same file also runs on Android (Termux). Anything not built here runs on the Python path.
+name: udp-engine
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "UDP_Rust/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # name = file suffix (rsys-udp-<name>); native = can run the binary here (tests + smoke test)
+          - { name: linux-x86_64,    runner: ubuntu-latest,    target: x86_64-unknown-linux-musl,      native: true,  musl: true }
+          - { name: linux-aarch64,   runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl,     native: true,  musl: true }
+          - { name: linux-arm,       runner: ubuntu-latest,    target: armv7-unknown-linux-musleabihf, native: false, cross: true }
+          - { name: linux-x86,       runner: ubuntu-latest,    target: i686-unknown-linux-musl,        native: false, cross: true }
+          - { name: windows-x86_64,  runner: windows-latest,   target: x86_64-pc-windows-msvc,         native: true,  exe: .exe }
+          - { name: windows-x86,     runner: windows-latest,   target: i686-pc-windows-msvc,           native: false, exe: .exe }
+          - { name: windows-aarch64, runner: windows-latest,   target: aarch64-pc-windows-msvc,        native: false, exe: .exe }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: "${{ matrix.target }}"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: UDP_Rust
+      - name: musl tools
+        if: matrix.musl
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: cross
+        if: matrix.cross
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: "golden vectors, written by udp.py and manifest.py, checked bit-exact by the unit tests"
+        run: |
+          python -m pip install msgpack
+          python UDP_Rust/tests/gen_golden.py
+      - name: unit tests (native targets)
+        if: matrix.native
+        working-directory: UDP_Rust
+        run: cargo test --release --target ${{ matrix.target }}
+      - name: build
+        working-directory: UDP_Rust
+        shell: bash
+        run: |
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            cross build --release --target ${{ matrix.target }}
+          else
+            cargo build --release --target ${{ matrix.target }}
+          fi
+          mkdir -p ../dist
+          cp target/${{ matrix.target }}/release/rsys-udp${{ matrix.exe }} ../dist/rsys-udp-${{ matrix.name }}${{ matrix.exe }}
+      - name: "smoke test (native targets), udp.py to udp.py over loopback, all engine combinations"
+        if: matrix.native
+        shell: bash
+        run: |
+          for c in "rust rust" "python rust" "rust python"; do
+            set -- $c
+            python UDP_Rust/tests/smoke.py dist/rsys-udp-${{ matrix.name }}${{ matrix.exe }} --engine-sender $1 --engine-receiver $2
+          done
+      - name: "--bin get from a local binary (native targets), installs and probes it"
+        if: matrix.native
+        shell: bash
+        run: python udp.py --bin get --bin-from dist/rsys-udp-${{ matrix.name }}${{ matrix.exe }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: "rsys-udp-${{ matrix.name }}"
+          path: "dist/*"
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: "rsys-udp-*"
+          merge-multiple: true
+      - name: checksums
+        working-directory: dist
+        run: sha256sum rsys-udp-* | tee SHA256SUMS
+      - name: tag and release
+        env:
+          GH_TOKEN: "${{ github.token }}"
+        run: |
+          ver=$(grep -m1 '^version' UDP_Rust/Cargo.toml | cut -d'"' -f2)
+          tag="engine-v${ver}-${{ github.run_number }}"
+          sha=$(git rev-parse HEAD)
+          gh release create "$tag" dist/* --target "$sha" --latest \
+            --title "UDP engine ${ver} (build ${{ github.run_number }})" \
+            --notes "rsys-udp engine for udp.py. Install: python udp.py --bin get. Wire protocol 2, engine contract 1. SHA-256 of every file in SHA256SUMS."
