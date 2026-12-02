@@ -33,7 +33,7 @@ jobs:
           - { name: windows-x86,     runner: windows-latest,   target: i686-pc-windows-msvc,           native: false, exe: .exe }
           - { name: windows-aarch64, runner: windows-latest,   target: aarch64-pc-windows-msvc,        native: false, exe: .exe }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6.0.3
         with:
           # Fetch the branch name instead of the raw SHA to avoid SHA-256 fetch errors
           ref: ${{ github.ref_name }}
@@ -86,7 +86,7 @@ jobs:
         if: matrix.native
         shell: bash
         run: python udp.py --bin get --bin-from dist/rsys-udp-${{ matrix.name }}${{ matrix.exe }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6.0.3
         with:
           name: "rsys-udp-${{ matrix.name }}"
           path: "dist/*"
@@ -96,11 +96,11 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6.0.3
         with:
           ref: ${{ github.ref_name }}
           fetch-depth: 0
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v6.0.3
         with:
           path: dist
           pattern: "rsys-udp-*"
