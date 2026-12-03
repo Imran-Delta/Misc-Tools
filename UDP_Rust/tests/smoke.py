@@ -3,7 +3,7 @@
    python3 tests/smoke.py ENGINE_BINARY [--engine-sender rust|python] [--engine-receiver rust|python]
 Builds a small multi-file tree (shared pieces, an odd tail), transfers it and compares every byte."""
 import argparse, filecmp, os, random, subprocess, sys, tempfile, time
-REPO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
+REPO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 UDP, MANIFEST = os.path.join(REPO, "udp.py"), os.path.join(REPO, "manifest.py")
 
 ap = argparse.ArgumentParser()
