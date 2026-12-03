@@ -3,7 +3,7 @@
 The Rust unit tests (src/golden.rs) must reproduce every one bit-exactly. Run from anywhere:  python3 tests/gen_golden.py"""
 import hashlib, json, os, shutil, subprocess, sys, zlib
 HERE = os.path.dirname(os.path.abspath(__file__))
-REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
+REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, REPO)
 import udp  # noqa: E402
 
