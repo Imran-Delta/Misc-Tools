@@ -86,7 +86,7 @@ jobs:
         if: matrix.native
         shell: bash
         run: python udp.py --bin get --bin-from dist/rsys-udp-${{ matrix.name }}${{ matrix.exe }}
-      - uses: actions/upload-artifact@v6.0.3
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: "rsys-udp-${{ matrix.name }}"
           path: "dist/*"
@@ -100,7 +100,7 @@ jobs:
         with:
           ref: ${{ github.ref_name }}
           fetch-depth: 0
-      - uses: actions/download-artifact@v6.0.3
+      - uses: actions/download-artifact@v8.0.2
         with:
           path: dist
           pattern: "rsys-udp-*"
