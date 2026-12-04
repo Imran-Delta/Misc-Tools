@@ -24,6 +24,7 @@ import random
 import re
 import tempfile
 import tkinter as tk
+from types import SimpleNamespace
 from tkinter import filedialog, ttk
 from tkinter import font as tkfont
 
@@ -136,6 +137,17 @@ _BUTTONS = {  # kind: (bg, fg, hover bg, press bg)
 }
 
 
+class Tok(str):
+    """A colour string that remembers which token it came from, so older code can keep writing bg=C["bg"] and
+    still be repainted on a theme change (see Theme.W)."""
+    token = ""
+
+    def __new__(cls, value, token=""):
+        o = super().__new__(cls, value)
+        o.token = token
+        return o
+
+
 class Theme:
     def __init__(self, root: tk.Misc, path: str = SETTINGS_FILE, settings: dict = None):
         self.root, self.path = root, path
@@ -154,15 +166,17 @@ class Theme:
         self.font_sm = tkfont.Font(root=root, family=face, size=9)
         self.font_mono = tkfont.Font(root=root, family=mono, size=10)
         ttk.Style(root).theme_use("clam")                  # first: theme_use after configure would reset the styles
-        self.C = colors(effective_theme(self.s))          # reg() paints at once, so the colours must exist before it
+        self.C: dict = {}                                  # updated in place on every theme change: `C = th.C` stays live
+        self._set_colors()                                 # reg() paints at once, so the colours must exist before it
+        self.W = SimpleNamespace(**{n: self.wrap(getattr(tk, n)) for n in
+                                    ("Label", "Frame", "Entry", "Text", "Button", "Checkbutton", "Canvas", "Listbox")})
         self.reg(root, bg="bg")
         self.apply()
 
     # -- state
     def apply(self):
         """Recolour everything from self.s (ttk through styles, raw tk widgets through the registry)."""
-        self.id = effective_theme(self.s)
-        self.C = colors(self.id)
+        self._set_colors()
         base = 10 if self.s["density"] == "comfortable" else 9
         for f, d in ((self.font, 0), (self.font_bold, 0), (self.font_sm, -1)):
             f.configure(size=base + d)
@@ -172,6 +186,25 @@ class Theme:
             self._paint(w, tokens)
         for cb in list(self._cbs):
             cb(self)
+
+    def _set_colors(self):
+        self.id = effective_theme(self.s)
+        self.C.clear()
+        self.C.update({k: Tok(v, k) for k, v in colors(self.id).items()})
+
+    def wrap(self, cls):
+        """tk widget class whose colour options given as Tok values (bg=C["bg"]) are registered for repainting."""
+        def make(parent=None, *a, **kw):
+            w = cls(parent, *a, **kw)
+            toks = {o: v.token for o, v in kw.items() if isinstance(v, Tok)}
+            if toks:
+                self._reg.setdefault(w, {}).update(toks)
+            return w
+        return make
+
+    def scrolled(self, parent, factory):
+        """A vertically scrollable page: factory(canvas) builds the content; returns the widget to add to the notebook."""
+        return ScrollFrame(self, parent, factory).frame
 
     def set(self, **changes):
         """Change settings: saved to the shared file (best effort), applied at once."""
@@ -335,6 +368,36 @@ class Theme:
 
     def settings_button(self, parent, panel, **kw):
         return self.button(parent, "⚙ View", panel.toggle, **kw)
+
+
+class ScrollFrame:
+    """Vertical scroll container. The wheel scrolls it while the pointer is over it (not over a text box)."""
+
+    def __init__(self, th: Theme, parent, factory, height: int = 430):
+        self.frame = th.frame(parent)
+        cv = tk.Canvas(self.frame, highlightthickness=0, bd=0, height=height)
+        th.reg(cv, bg="bg")
+        vsb = ttk.Scrollbar(self.frame, orient="vertical", command=cv.yview)
+        cv.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")
+        cv.pack(side="left", fill="both", expand=True)
+        self.inner = factory(cv)
+        win = cv.create_window(0, 0, window=self.inner, anchor="nw")
+        cv.bind("<Configure>", lambda e: cv.itemconfigure(win, width=e.width))
+        self.inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
+
+        def wheel(e):
+            try:
+                w = cv.winfo_containing(*cv.winfo_pointerxy())
+            except (tk.TclError, KeyError):
+                return
+            if w is None or isinstance(w, tk.Text) or not str(w).startswith(str(self.frame)):
+                return
+            box = cv.bbox("all")
+            if box and box[3] > cv.winfo_height():
+                cv.yview_scroll(-1 if (getattr(e, "delta", 0) > 0 or e.num == 4) else 1, "units")
+        for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            cv.bind_all(ev, wheel, add="+")
 
 
 # ─── console ─────────────────────────────────────────────────────────────

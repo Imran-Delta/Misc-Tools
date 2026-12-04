@@ -15,7 +15,7 @@ ap.add_argument("--verify-final", default="full")
 a = ap.parse_args()
 env = dict(os.environ, UDP_MANIFEST_ENGINE=os.path.abspath(a.engine), PYTHONUTF8="1")
 rnd = random.Random(7)
-work = tempfile.mkdtemp(prefix="rsys_smoke_")
+work = tempfile.mkdtemp(prefix="udp_smoke_")
 src = os.path.join(work, "src")
 os.makedirs(os.path.join(src, "sub", "deep"))
 def w(rel, data):

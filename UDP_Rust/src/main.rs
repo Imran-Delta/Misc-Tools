@@ -1,4 +1,4 @@
-//! rsys-udp: Rust engine behind udp.py (see UDP_ENGINE_SPEC.md section 7). Not a standalone tool:
+//! udp-engine: Rust engine behind udp.py (see UDP_ENGINE_SPEC.md section 7). Not a standalone tool:
 //! udp.py resolves arguments, builds the manifest, launches this and relays its events.
 mod events;
 #[cfg(test)]
@@ -84,7 +84,7 @@ fn main() {
     let args = match Args::parse(&argv) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("rsys-udp: {e}");
+            eprintln!("udp-engine: {e}");
             std::process::exit(EXIT_USAGE);
         }
     };
@@ -92,7 +92,7 @@ fn main() {
         println!(
             "{}",
             serde_json::json!({
-                "engine": "rsys-udp", "version": env!("CARGO_PKG_VERSION"), "protocol": PROTOCOL, "contract": CONTRACT,
+                "engine": "udp-engine", "version": env!("CARGO_PKG_VERSION"), "protocol": PROTOCOL, "contract": CONTRACT,
                 "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
             })
         );
@@ -111,7 +111,7 @@ fn main() {
         Some("send") => sender::run(&args),
         Some("recv") => receiver::run(&args),
         _ => {
-            eprintln!("rsys-udp: --mode send|recv required");
+            eprintln!("udp-engine: --mode send|recv required");
             EXIT_USAGE
         }
     };

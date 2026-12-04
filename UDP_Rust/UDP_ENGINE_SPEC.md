@@ -1,4 +1,4 @@
-# rsys UDP engine (Rust) — spec extracted from `udp.py`
+# UDP engine (Rust) — spec extracted from `udp.py`
 
 Status: **draft 1, 2026-11-22.** Source of truth = `udp.py` (3426 lines) + how `Daemon_Node.py` launches it.
 Anything marked **[PROPOSAL]** is new (not in udp.py) and needs your decision. Anything marked **[FINDING]** is something I saw in the code.
@@ -13,7 +13,7 @@ Conventions
 ## 0. Scope and architecture
 
 ```
-Daemon_Node.py ──spawns──> udp.py ──spawns──> rsys-udp engine (Rust)
+Daemon_Node.py ──spawns──> udp.py ──spawns──> udp-engine (Rust)
    reads stdout/stderr        │  parses args, builds/loads manifest,
    of udp.py                  │  checks paths, picks Rust or Python,
                               │  relays engine events as --emit output,
@@ -362,7 +362,7 @@ Counters in `summary` (receiver): `datagrams, crc_fail, bad_frame, bad_len, bad_
 
 ## 7. Engine contract udp.py ↔ Rust  **[PROPOSAL — needs your decision]**
 
-**Launch.** `udp.py` resolves everything, then runs `rsys-udp-<target>` (next to udp.py) with flags named and behaving exactly like udp.py's, but only the resolved ones:
+**Launch.** `udp.py` resolves everything, then runs `udp-engine-<target>` (next to udp.py) with flags named and behaving exactly like udp.py's, but only the resolved ones:
 - sender: `--mode send --manifest FILE --root DIR --dest H:P --segment-size --rate --batch-size --gso-limit --timer --done-grace --max-retries --max-pieces --allow-reroute --no-ack`
 - receiver: `--mode recv --listen … --save-path … [--sourceid/--manisource …] --segment-size --max-retries --max-pieces --start-timeout --auto-exit --exit-after … --source-timeout --ping-interval --stall --mnck-blocks --mnck-interval --reorder-window --max-inflight --recv-limit --verify-workers --reuse-buffer --max-manifest --delete-completed-sources --save-manifest FILE`
 - `--debug` / `-x` forwarded.
@@ -440,7 +440,7 @@ The engine supports blake2b only (§2.7), so this is `blake2b(key=salt, digest_s
 
 ## 12. Status 2026-11-23 **[IMPLEMENTED, Linux x86_64 tested only]**
 
-Layout: `UDP_Rust/` (crate `rsys-udp`: `wire`, `msgpack`, `manifest`, `util`, `events`, `sender`, `receiver/{mod,state,worker,files}`), `tests/gen_golden.py` (vectors from udp.py/manifest.py, checked bit-exact by `cargo test`), `tests/smoke.py` (udp.py ↔ udp.py loopback), `.github/workflows/udp-engine.yml`.
+Layout: `UDP_Rust/` (crate `udp-engine`: `wire`, `msgpack`, `manifest`, `util`, `events`, `sender`, `receiver/{mod,state,worker,files}`), `tests/gen_golden.py` (vectors from udp.py/manifest.py, checked bit-exact by `cargo test`), `tests/smoke.py` (udp.py ↔ udp.py loopback), `.github/workflows/udp-engine.yml`.
 
 udp.py side (section 7 contract): `--engine auto|rust|python`, `--engine-path` / env `UDP_MANIFEST_ENGINE` (old name `RSYS_UDP_ENGINE` still honoured), `--bin get|compile` + `--bin-from` (install and exit), selection rules, `--protocol` check, event relay (`listening` line, ticker, `done`/`failed` lines, `--emit=events`), pre-start fallback to Python, in-process full re-verification (`_tree_verify`: every piece hash + `full_hash`, read back from disk) **before** the `done` line. The engine runs with `--verify-final` first (its own full-hash pass before DONE), so both sides verify the same data.
 

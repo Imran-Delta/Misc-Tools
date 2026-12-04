@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # udp.py
 """
-rsys UDP transfer: sender + receiver, one-shot process.
+UDP transfer: sender + receiver, one-shot process.
 
   --send=true   (default)  sender
   --send=false             receiver
@@ -3144,7 +3144,7 @@ def render_help(parser, topic: str, st: Style) -> str:
     width = max(60, min(shutil.get_terminal_size((100, 24)).columns, 110))
     meta = parser._meta
     L = []
-    L.append(st("udp.py", "b", "cyan") + "  rsys UDP transfer (one-shot sender / receiver)")
+    L.append(st("udp.py", "b", "cyan") + "  UDP transfer (one-shot sender / receiver)")
     L.append("")
     L.append(st("usage", "b") + "  " + st("sender", "green", "b") + "    udp.py "
              + st("--manifest", "cyan") + " M | " + st("--source", "cyan") + " DIR.. "
@@ -3246,7 +3246,7 @@ def _on_signal(signum, frame):
 
 def build_parser():
     p = argparse.ArgumentParser(prog="udp.py", add_help=False,
-                                description="rsys UDP transfer.")
+                                description="UDP transfer.")
     p._meta = {}
 
     def grp(title, tag, color, topics, desc=""):
@@ -3441,7 +3441,7 @@ def build_parser():
                    help="auto: use the Rust engine when a matching binary is installed and the run is supported, "
                         "else Python. rust: fail instead of falling back. python: never use it.")
     g.add_argument("--engine-path", metavar="FILE",
-                   help="Engine binary to use (default: UDP_Rust/bin/rsys-udp-<os>-<arch> next to udp.py; "
+                   help="Engine binary to use (default: udp-engine-<os>-<arch> next to udp.py; "
                         "env UDP_MANIFEST_ENGINE).")
     g.add_argument("--verify-final", default="full", choices=["full", "engine", "off"],
                    help="Rust engine receiver: how the finished files are re-checked against the manifest. Every piece is always "
@@ -3449,13 +3449,14 @@ def build_parser():
                         "sends DONE, then udp.py re-reads it again (two passes, safest, slowest). engine: only the engine's pass. "
                         "off: per-piece checks only.")
     g.add_argument("--bin", choices=["get", "compile"],
-                   help="Install the engine and exit. get: download the latest release of the git remote "
-                        "(SHA-256 checked; a private repo uses a token from env GH_TOKEN/GITHUB_TOKEN, `gh auth login` or "
-                        "git's stored https credentials). compile: build with cargo from UDP_Rust.")
+                   help="Install the engine next to udp.py and exit. get: download the newest udp-engine-v* release of "
+                        "github.com/Imran-Delta/Misc-Tools (SHA-256 checked; a private repo uses a token from env "
+                        "GH_TOKEN/GITHUB_TOKEN, `gh auth login` or git's stored https credentials). "
+                        "compile: build with cargo from UDP_Rust.")
     g.add_argument("--bin-from", metavar="LINK|PATH",
                    help="With --bin: where to get it. get: GitHub repo URL, https link to the binary (a SHA256SUMS "
                         "file must sit beside it) or a local binary. compile: a repo or crate directory, or a git URL. "
-                        "Default: this repo's git remote / UDP_Rust.")
+                        "Default: get = the repo above, compile = UDP_Rust next to udp.py.")
 
     g = grp("Output", "OUT", "cyan", "sender receiver")
     g.add_argument("--emit", default="auto", choices=["auto", "progress", "events", "none"],
@@ -3477,8 +3478,10 @@ def build_parser():
 # ── Rust engine (UDP_Rust) ────────────────────────────────────
 # udp.py stays the entry point: it resolves arguments, builds or loads the manifest, decides Rust or Python, relays the
 # engine's JSON events as whatever --emit asked for, and re-verifies the written data against the manifest's full_hash.
-# The engine (rsys-udp) re-implements the sender and receiver; wire protocol rev must match (ENGINE_PROTOCOL).
-ENGINE_PROTOCOL = 2          # wire revision, must equal `rsys-udp --protocol` "protocol"
+# The engine (udp-engine) re-implements the sender and receiver; wire protocol rev must match (ENGINE_PROTOCOL).
+ENGINE_KEY = "udp-engine"                          # binary files are <key>-<os>-<arch>; release tags are <key>-v<version>-<run>
+ENGINE_REPO = "https://github.com/Imran-Delta/Misc-Tools"   # --bin get reads the newest <key>-v* release of this repo
+ENGINE_PROTOCOL = 2          # wire revision, must equal `udp-engine --protocol` "protocol"
 ENGINE_CONTRACT = 1          # udp.py <-> engine argument/event contract (UDP_ENGINE_SPEC.md section 7)
 ENGINE_START_GRACE = 2.0     # an engine that dies this soon after launch without a `start` event falls back to Python
 
@@ -3497,12 +3500,18 @@ def _engine_target():
 
 def _engine_filename():
     t = _engine_target()
-    return None if t is None else f"rsys-udp-{t}" + (".exe" if t.startswith("windows") else "")
+    return None if t is None else f"{ENGINE_KEY}-{t}" + (".exe" if t.startswith("windows") else "")
+
+
+def _engine_legacy_filename():
+    """The name binaries had before the rename; still found, never installed."""
+    n = _engine_filename()
+    return None if n is None else "rsys-udp-" + n[len(ENGINE_KEY) + 1:]
 
 
 def _engine_dirs():
     here = os.path.dirname(os.path.abspath(__file__))
-    return [os.path.join(here, "UDP_Rust", "bin"), here]
+    return [here, os.path.join(here, "UDP_Rust", "bin")]        # next to udp.py first (also where --bin installs)
 
 
 _ENGINE_PROBE = {}
@@ -3536,12 +3545,12 @@ def _engine_find(a):
     if not explicit:
         if name is None:
             return None, f"no engine is built for {sys.platform}/{platform.machine()}"
-        cands = [os.path.join(d, name) for d in _engine_dirs()]
+        cands = [os.path.join(d, n) for d in _engine_dirs() for n in (name, _engine_legacy_filename())]
     for c in cands:
         if os.path.isfile(c):
             ok, why = _engine_probe(c)
             return (c, "") if ok else (None, why)
-    return None, "no engine binary found (" + ", ".join(cands[:2]) + "); install one with --bin get|compile"
+    return None, "no engine binary found (" + ", ".join(cands[:1]) + "); install one with --bin get|compile"
 
 
 def _engine_ineligible(a, manifests):
@@ -3624,7 +3633,7 @@ def _tree_verify(m, root):
 
 
 class EngineRun:
-    """Runs rsys-udp for one udp.py invocation and turns its JSON-line events into udp.py's own output."""
+    """Runs udp-engine for one udp.py invocation and turns its JSON-line events into udp.py's own output."""
 
     def __init__(self, path, argv, a, out, sending, mfiles=None):
         self.path, self.argv, self.a, self.out, self.sending = path, argv, a, out, sending
@@ -3811,20 +3820,6 @@ def _engine_recv_argv(a, slots_args, save_manifest):
 
 # ── --bin get|compile: install the engine next to udp.py ────────────
 
-def _git_remote(path):
-    try:
-        r = subprocess.run(["git", "-C", path, "remote", "get-url", "origin"], capture_output=True, text=True, timeout=10)
-        return r.stdout.strip() if r.returncode == 0 else ""
-    except (OSError, subprocess.SubprocessError):
-        return ""
-
-
-def _release_base(src):
-    """A repo URL or a git remote (https/ssh form) on github.com -> '.../releases/latest/download/'; else None."""
-    m = re.match(r"^(?:https?://github\.com/|git@github\.com:|ssh://git@github\.com/)([^/]+)/([^/]+?)(?:\.git)?/?$", src.strip())
-    return f"https://github.com/{m.group(1)}/{m.group(2)}/releases/latest/download/" if m else None
-
-
 def _bin_install(src_path, dest_dir, out):
     ok, why = _engine_probe(src_path)
     if not ok:
@@ -3840,7 +3835,7 @@ def _bin_install(src_path, dest_dir, out):
 
 def _http_get(url, limit=256 << 20):
     import urllib.request
-    req = urllib.request.Request(url, headers={"User-Agent": "rsys-udp-installer"})
+    req = urllib.request.Request(url, headers={"User-Agent": "udp-installer"})
     with urllib.request.urlopen(req, timeout=60) as r:
         data = r.read(limit + 1)
     if len(data) > limit:
@@ -3891,7 +3886,7 @@ def _gh_api_get(url, token, accept, limit):
 
     if not url.startswith("https://api.github.com/"):
         raise RuntimeError("refusing to send the token anywhere but api.github.com")
-    req = urllib.request.Request(url, headers={"User-Agent": "rsys-udp-installer", "Accept": accept,
+    req = urllib.request.Request(url, headers={"User-Agent": "udp-installer", "Accept": accept,
                                                "Authorization": f"Bearer {token}", "X-GitHub-Api-Version": "2022-11-28"})
     try:
         with urllib.request.build_opener(_Stop).open(req, timeout=60) as r:
@@ -3906,18 +3901,43 @@ def _gh_api_get(url, token, accept, limit):
     return data
 
 
-def _bin_fetch_private(owner, repo, names, token, out):
-    """Latest release of a private repo through the API -> {asset name: bytes}."""
-    rel = json.loads(_gh_api_get(f"https://api.github.com/repos/{owner}/{repo}/releases/latest", token,
-                                 "application/vnd.github+json", 4 << 20))
-    ids = {x["name"]: x["id"] for x in rel.get("assets", [])}
+def _release_assets(owner, repo, names, out):
+    """Newest release of owner/repo whose tag starts with '<ENGINE_KEY>-v' -> {asset name: bytes}.
+    A public repo needs no login. A private one answers 404 without a token, then a token already on this machine is used."""
+    import urllib.error
+    api = f"https://api.github.com/repos/{owner}/{repo}/releases?per_page=30"
+    token = None
+    try:
+        rels = json.loads(_http_get(api, 4 << 20))
+    except urllib.error.HTTPError as e:
+        if e.code not in (401, 403, 404):
+            raise
+        token, where = _gh_token()
+        if not token:
+            raise RuntimeError(f"HTTP {e.code} from {api}. If {owner}/{repo} is private: set GH_TOKEN, run `gh auth login`, or "
+                               "have git store https credentials for github.com (an ssh key cannot be used for this download)")
+        out.err(f"HTTP {e.code}: private repo? retrying with the token from {where}")
+        try:
+            rels = json.loads(_gh_api_get(api, token, "application/vnd.github+json", 4 << 20))
+        except urllib.error.HTTPError as e2:
+            raise RuntimeError(f"GitHub API answered HTTP {e2.code} using the token from {where}; it needs read access to "
+                               f"{owner}/{repo} (classic PAT: repo scope, fine-grained: Contents read)")
+    rel = next((r for r in rels if r.get("tag_name", "").startswith(ENGINE_KEY + "-v")
+                and not r.get("draft") and not r.get("prerelease")), None)
+    if rel is None:
+        raise RuntimeError(f"{owner}/{repo} has no release tagged {ENGINE_KEY}-v* yet "
+                           f"(Actions > udp-engine > Run workflow publishes one)")
+    assets = {x["name"]: x for x in rel.get("assets", [])}
     got = {}
     for n in names:
-        if n not in ids:
-            raise RuntimeError(f"release {rel.get('tag_name', '?')} has no asset {n}")
-        out.err(f"downloading {n} from release {rel.get('tag_name', '?')}")
-        got[n] = _gh_api_get(f"https://api.github.com/repos/{owner}/{repo}/releases/assets/{ids[n]}", token,
-                             "application/octet-stream", 256 << 20)
+        if n not in assets:
+            raise RuntimeError(f"release {rel['tag_name']} has no asset {n}")
+        out.err(f"downloading {n} from release {rel['tag_name']}")
+        if token:
+            got[n] = _gh_api_get(f"https://api.github.com/repos/{owner}/{repo}/releases/assets/{assets[n]['id']}", token,
+                                 "application/octet-stream", 256 << 20)
+        else:
+            got[n] = _http_get(assets[n]["browser_download_url"])
     return got
 
 
@@ -3925,48 +3945,32 @@ def _bin_get(a, out):
     name = _engine_filename()
     if name is None:
         raise RuntimeError(f"no engine is built for {sys.platform}/{platform.machine()}")
-    here = os.path.dirname(os.path.abspath(__file__))
-    src = a.bin_from or _git_remote(here)
-    if not src:
-        raise RuntimeError("no download location: pass --bin-from LINK|PATH (this folder has no git remote)")
+    src = a.bin_from or ENGINE_REPO
     dest_dir = _engine_dirs()[0]
     if os.path.isfile(src):                                   # a local binary
         return _bin_install(src, dest_dir, out)
-    base = _release_base(src)
-    url = (base + name) if base else (src + name if src.endswith("/") else src)
-    if not url.startswith("https://"):
-        raise RuntimeError(f"{url}: only https downloads are accepted")
-    sums_url = url.rsplit("/", 1)[0] + "/SHA256SUMS"
-    out.err(f"downloading {url}")
-    import urllib.error
-    try:
+    gh = _gh_repo(src)
+    if gh:                                                    # a GitHub repo: newest udp-engine-v* release
+        got = _release_assets(gh[0], gh[1], [name, "SHA256SUMS"], out)
+        data, sums, fname = got[name], got["SHA256SUMS"].decode("utf-8", "replace"), name
+    else:                                                     # a direct https link, SHA256SUMS beside it
+        url = src + name if src.endswith("/") else src
+        if not url.startswith("https://"):
+            raise RuntimeError(f"{url}: only https downloads are accepted")
+        sums_url = url.rsplit("/", 1)[0] + "/SHA256SUMS"
+        fname = url.rsplit("/", 1)[1]
+        out.err(f"downloading {url}")
         data = _http_get(url)
         try:
             sums = _http_get(sums_url, 1 << 20).decode("utf-8", "replace")
         except Exception as e:
             raise RuntimeError(f"cannot read {sums_url} ({e}); refusing an unverified binary")
-    except urllib.error.HTTPError as e:
-        gh = _gh_repo(src) if base else None
-        if e.code not in (401, 403, 404) or not gh:
-            raise
-        # GitHub answers 404 for a private repo without a login: retry with a token already on this machine
-        token, where = _gh_token()
-        if not token:
-            raise RuntimeError(f"HTTP {e.code} from {url}. If {gh[0]}/{gh[1]} is private: set GH_TOKEN, run `gh auth login`, or "
-                               "have git store https credentials for github.com (an ssh key cannot be used for this download)")
-        out.err(f"HTTP {e.code}: private repo? retrying with the token from {where}")
-        try:
-            got = _bin_fetch_private(gh[0], gh[1], [name, "SHA256SUMS"], token, out)
-        except urllib.error.HTTPError as e2:
-            raise RuntimeError(f"GitHub API answered HTTP {e2.code} using the token from {where}; it needs read access to "
-                               f"{gh[0]}/{gh[1]} (classic PAT: repo scope, fine-grained: Contents read)")
-        data, sums = got[name], got["SHA256SUMS"].decode("utf-8", "replace")
-    want = next((ln.split()[0] for ln in sums.splitlines() if ln.split()[-1:] == [url.rsplit('/', 1)[1]]), None)
+    want = next((ln.split()[0] for ln in sums.splitlines() if ln.split()[-1:] == [fname]), None)
     if want is None:
-        raise RuntimeError(f"SHA256SUMS has no entry for {url.rsplit('/', 1)[1]}")
+        raise RuntimeError(f"SHA256SUMS has no entry for {fname}")
     if hashlib.sha256(data).hexdigest() != want.lower():
         raise RuntimeError("SHA-256 mismatch; download discarded")
-    tmp = tempfile.mkdtemp(prefix="rsys_bin_")
+    tmp = tempfile.mkdtemp(prefix="udp_bin_")
     try:
         p = os.path.join(tmp, name)
         with open(p, "wb") as fh:
@@ -3984,7 +3988,7 @@ def _bin_compile(a, out):
     if src.startswith(("http://", "https://", "git@", "ssh://")) or src.endswith(".git"):
         if not shutil.which("git"):
             raise RuntimeError("git is needed to fetch the sources")
-        tmp = tempfile.mkdtemp(prefix="rsys_src_")
+        tmp = tempfile.mkdtemp(prefix="udp_src_")
         out.err(f"cloning {src}")
         subprocess.run(["git", "clone", "--depth", "1", src, tmp], check=True)
         src = tmp
@@ -3998,7 +4002,7 @@ def _bin_compile(a, out):
             raise RuntimeError("cargo not found; install Rust (https://rustup.rs) or use --bin get")
         out.err(f"compiling in {src} (cargo build --release)")
         subprocess.run(["cargo", "build", "--release"], cwd=src, check=True)
-        exe = os.path.join(src, "target", "release", "rsys-udp" + (".exe" if sys.platform.startswith("win") else ""))
+        exe = os.path.join(src, "target", "release", ENGINE_KEY + (".exe" if sys.platform.startswith("win") else ""))
         _bin_install(exe, _engine_dirs()[0], out)
     finally:
         if tmp:

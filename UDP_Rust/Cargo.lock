@@ -103,7 +103,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rsys-udp"
+name = "udp-engine"
 version = "0.1.0"
 dependencies = [
  "blake2",

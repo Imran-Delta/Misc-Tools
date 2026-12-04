@@ -1,13 +1,13 @@
 [package]
-name = "rsys-udp"
+name = "udp-engine"
 version = "0.1.0"
 edition = "2021"
-description = "rsys UDP transfer engine: the sender and receiver of udp.py in Rust. Launched by udp.py, never by hand."
+description = "UDP transfer engine: the sender and receiver of udp.py in Rust. Launched by udp.py, never by hand."
 license = "MIT"
 publish = false
 
 [[bin]]
-name = "rsys-udp"
+name = "udp-engine"
 path = "src/main.rs"
 
 [dependencies]
