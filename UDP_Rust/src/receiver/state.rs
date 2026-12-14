@@ -14,6 +14,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{mpsc, Arc};
 
+/// A finished receiver waits this long (s) for a re-asked DONE when `--exit-after idle:0` disables idle.
+const DONE_LINGER: f64 = 5.0;
+
 /// Piece hashes are uniformly random already: use their first 8 bytes as the table hash.
 #[derive(Default)]
 pub struct PrefixHasher(u64);
@@ -1650,7 +1653,8 @@ impl Core {
         let any_active = self.active().next().is_some();
         let all_complete = (any_active || !self.retired.is_empty()) && self.active().all(|s| s.complete());
         let fin = all_complete && self.sources_done() >= self.cfg.expect;
-        if fin && self.active().all(|s| s.notified && s.done_left == 0 && s.fatal_left == 0) {
+        let completed = fin && self.active().all(|s| s.notified && s.done_left == 0 && s.fatal_left == 0);
+        if completed {
             if self.active().any(|s| !s.all_written()) {
                 return Some(format!("pieces failed after {} requests each", self.cfg.max_retries));
             }
@@ -1673,8 +1677,11 @@ impl Core {
         if self.active().any(|s| s.fin == Fin::Running) {
             return None; // the final full-hash pass is running: silence is expected
         }
-        if pol.idle > 0.0 && now - self.last_rx > pol.idle {
-            return Some(format!("idle {} s", pol.idle));
+        // idle:0 turns idle off while receiving, but a finished receiver must still be able to end:
+        // after completion fall back to a short linger (it only waits for a lost DONE to be re-asked).
+        let idle = if pol.idle > 0.0 { pol.idle } else if completed { DONE_LINGER } else { 0.0 };
+        if idle > 0.0 && now - self.last_rx > idle {
+            return Some(format!("idle {} s", idle));
         }
         if fin {
             return None;

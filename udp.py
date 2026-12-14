@@ -115,6 +115,7 @@ ADDRESSED_OPS = (OP_NACK, OP_MNCK)   # protocol rev 2: only these carry it
 HOLE_LAG_BLOCKS = 16384   # reorder tolerance before a skipped piece is a "hole"
 STOP = threading.Event()  # set by SIGINT/SIGTERM
 SIGNUM = [0]
+DONE_LINGER = 5.0   # s a finished receiver waits for a re-asked DONE when idle is disabled (--exit-after idle:0)
 
 
 def _nack_str(s: str) -> bytes:
@@ -1379,8 +1380,10 @@ class SenderRun:
         finally:
             for t in list(self.live):                # drain in-flight batches first,
                 t.join(5.0)                          # so DEATH is the last frame sent
-            if STOP.is_set() and not self.done_evt.is_set() and not a.no_ack:
-                self.tx.ctrl(OP_DEATH)
+            # any end without DONE (signal, read error, pieces given up, ...) tells the receiver; UDP, so twice
+            if not self.done_evt.is_set() and not self.done_by_acks and not a.no_ack:
+                for _ in range(2):
+                    self.tx.ctrl(OP_DEATH)
             stopped = STOP.is_set()
             rd.close()
             self.tx.close()
@@ -2800,8 +2803,9 @@ class Receiver:
         pol = self.policy
         all_complete = bool(srcs or self.retired) and all(s.complete for s in srcs)
         fin = all_complete and self._sources_done(srcs) >= self.expect       # --expect-sources: wait for N, not just those seen
-        if fin and all(s.notified and s.done_left == 0 and s.fatal_left == 0
-                       for s in srcs):
+        completed = fin and all(s.notified and s.done_left == 0 and s.fatal_left == 0
+                                for s in srcs)
+        if completed:
             if any(not s.all_written for s in srcs):
                 return f"pieces failed after {self.max_retries} requests each"
             if self.a.auto_exit:
@@ -2814,8 +2818,11 @@ class Receiver:
             if now - t0 > pol.start:
                 return f"nothing received within --start-timeout {pol.start:g} s"
             return None
-        if pol.idle and now - self.last_rx > pol.idle:
-            return f"idle {pol.idle:g} s"
+        # idle:0 turns idle off while receiving, but a finished receiver must still be able to end:
+        # after completion fall back to a short linger (it only waits for a lost DONE to be re-asked).
+        idle = pol.idle or (DONE_LINGER if completed else 0.0)
+        if idle and now - self.last_rx > idle:
+            return f"idle {idle:g} s"
         if fin:
             return None
         if pol.nprogress and now - self.last_progress > pol.nprogress:

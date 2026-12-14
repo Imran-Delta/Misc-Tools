@@ -1272,8 +1272,11 @@ fn run_sender(sh: Arc<Shared>) -> i32 {
     }
     // drain in-flight batches first, so DEATH is the last frame sent
     sh.drain_inflight();
-    if stopping() && !sh.done() && !cfg.no_ack {
-        sh.tx.ctrl(OP_DEATH, &[]);
+    // any end without DONE (signal, read error, pieces given up, ...) tells the receiver; UDP, so twice
+    if !sh.done() && !sh.done_by_acks.load(Relaxed) && !cfg.no_ack {
+        for _ in 0..2 {
+            sh.tx.ctrl(OP_DEATH, &[]);
+        }
     }
     let stopped = stopping();
     sh.queue.close();

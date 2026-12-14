@@ -2208,6 +2208,291 @@ def _verify_mode(manifest_path, root, ignore_version,
     return 0
 
 
+# ── BitTorrent v2 (BEP 52) verification ───────────────────────────
+# Separate from the manifest format: a v2 torrent hashes every file on its own
+# (16 KiB SHA-256 leaves, merkle tree padded with zero hashes) and pieces never
+# span files, so it cannot be mapped onto one concatenated piece stream.
+# The .torrent is untrusted input: bounded bencode, path components checked.
+
+_BT_BLOCK = 16384
+_BT_MAX_DEPTH = 32
+
+
+def _bdecode(data: bytes):
+    """Strict bencode decoder (dict keys stay bytes). Raises ValueError."""
+    n = len(data)
+    pos = 0
+
+    def num(end_ch):
+        nonlocal pos
+        end = data.find(end_ch, pos)
+        if end < 0:
+            raise ValueError("unterminated number")
+        s = data[pos:end]
+        if not re.fullmatch(rb'-?(0|[1-9][0-9]*)', s) or s == b'-0':
+            raise ValueError(f"bad number {s[:20]!r}")
+        pos = end + 1
+        return int(s)
+
+    def parse(depth):
+        nonlocal pos
+        if depth > _BT_MAX_DEPTH:
+            raise ValueError("nesting too deep")
+        if pos >= n:
+            raise ValueError("unexpected end of data")
+        c = data[pos:pos + 1]
+        if c == b'i':
+            pos += 1
+            return num(b'e')
+        if c == b'l':
+            pos += 1
+            out = []
+            while data[pos:pos + 1] != b'e':
+                out.append(parse(depth + 1))
+            pos += 1
+            return out
+        if c == b'd':
+            pos += 1
+            out = {}
+            while data[pos:pos + 1] != b'e':
+                k = parse(depth + 1)
+                if not isinstance(k, bytes):
+                    raise ValueError("dict key is not a string")
+                out[k] = parse(depth + 1)
+            pos += 1
+            return out
+        if c.isdigit():
+            ln = num(b':')
+            if ln < 0 or pos + ln > n:
+                raise ValueError("string runs past the end")
+            s = data[pos:pos + ln]
+            pos += ln
+            return s
+        raise ValueError(f"unexpected byte {c!r} at {pos}")
+
+    v = parse(0)
+    if pos != n:
+        raise ValueError("trailing data after the torrent")
+    return v
+
+
+def _bt_pow2ceil(x: int) -> int:
+    return 1 << max(0, (x - 1).bit_length())
+
+
+def _bt_merkle(hashes, width, zero_leaf):
+    """Root of a binary tree over `hashes`, padded with `zero_leaf` up to `width` (a power of two)."""
+    layer = list(hashes) + [zero_leaf] * (width - len(hashes))
+    while len(layer) > 1:
+        layer = [hashlib.sha256(layer[i] + layer[i + 1]).digest() for i in range(0, len(layer), 2)]
+    return layer[0]
+
+
+_BT_Z0 = b'\x00' * 32
+
+
+def _bt_data_root(data: bytes, width: int) -> bytes:
+    leaves = [hashlib.sha256(data[i:i + _BT_BLOCK]).digest() for i in range(0, len(data), _BT_BLOCK)]
+    return _bt_merkle(leaves, width, _BT_Z0)
+
+
+def _bt_safe_part(b: bytes):
+    s = b.decode('utf-8', 'surrogateescape')
+    if s in ('', '.', '..') or any(ch in s for ch in ('/', '\\', '\0')):
+        raise ValueError(f"unsafe path component {s!r}")
+    return s
+
+
+def _bt_walk(node, path, out, depth=0):
+    if depth > _BT_MAX_DEPTH:
+        raise ValueError("file tree too deep")
+    for k, v in node.items():
+        if not isinstance(v, dict):
+            raise ValueError("file tree entry is not a dict")
+        if k == b'':
+            out.append((path, v))
+        else:
+            _bt_walk(v, path + (_bt_safe_part(k),), out, depth + 1)
+
+
+def _bt_check_file(path, length, proot, layer, piece_len, ex, max_pending, prog):
+    """-> (status, detail, bad_piece_indexes). status: OK FAIL MISSING SIZE SHORT NOTFILE."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return 'MISSING', '', []
+    if not os.path.isfile(path):
+        return 'NOTFILE', '', []
+    if st.st_size != length:
+        return 'SIZE', f"expected {length:,} bytes, found {st.st_size:,}", []
+    if length == 0:
+        return 'OK', '', []
+    prog.set_file(path)
+    piece_blocks = piece_len // _BT_BLOCK
+    bad = []
+    with open(path, 'rb') as f:
+        if length <= piece_len:
+            data = f.read(length)
+            prog.add(len(data))
+            if len(data) != length:
+                return 'SHORT', '', []
+            width = _bt_pow2ceil(-(-length // _BT_BLOCK))
+            return ('OK', '', []) if _bt_data_root(data, width) == proot else ('FAIL', '', [0])
+        npieces = -(-length // piece_len)
+        pending = []
+        def drain_one():
+            i, fut = pending.pop(0)
+            if fut.result() != layer[i * 32:(i + 1) * 32]:
+                bad.append(i)
+        for i in range(npieces):
+            want = min(piece_len, length - i * piece_len)
+            data = f.read(want)
+            prog.add(len(data))
+            if len(data) != want:
+                for _ in range(len(pending)):
+                    drain_one()
+                return 'SHORT', f"file ended in piece {i}", bad
+            pending.append((i, ex.submit(_bt_data_root, data, piece_blocks)))
+            if len(pending) >= max_pending:
+                drain_one()
+        while pending:
+            drain_one()
+    return ('OK', '', []) if not bad else ('FAIL', '', bad)
+
+
+def _verify_torrent(torrent_path, root, threads_arg, quiet):
+    """Verify files under ROOT against a BitTorrent v2 / hybrid .torrent (BEP 52). Exit 0 only if all match."""
+    try:
+        with open(torrent_path, 'rb') as fh:
+            raw = fh.read(64 << 20)
+            if fh.read(1):
+                _err(f"{torrent_path} is larger than 64 MiB: not a torrent")
+                return 1
+    except OSError as e:
+        _err(f"cannot open {torrent_path}: {e.strerror or e}")
+        return 1
+    try:
+        meta = _bdecode(raw)
+        info = meta[b'info']
+        if info.get(b'meta version') != 2:
+            _err("not a v2 or hybrid torrent (info has no 'meta version' 2); v1-only torrents are not supported")
+            return 1
+        piece_len = info[b'piece length']
+        if (not isinstance(piece_len, int) or piece_len < _BT_BLOCK
+                or piece_len & (piece_len - 1)):
+            raise ValueError(f"bad piece length {piece_len!r}")
+        name = _bt_safe_part(info[b'name'])
+        entries = []
+        _bt_walk(info[b'file tree'], (), entries)
+        layers = meta.get(b'piece layers', {})
+        files = []
+        for parts, leaf in entries:
+            length = leaf[b'length']
+            if not isinstance(length, int) or length < 0:
+                raise ValueError("bad file length")
+            proot = leaf.get(b'pieces root', b'')
+            if length > 0 and len(proot) != 32:
+                raise ValueError(f"file {'/'.join(parts)!r}: missing or bad 'pieces root'")
+            files.append((parts, length, proot))
+        files.sort(key=lambda t: t[0])
+    except (KeyError, TypeError, ValueError, AttributeError) as e:
+        _err(f"{torrent_path} is not a valid v2 torrent: {e}")
+        return 1
+
+    try:
+        threads_n = parse_threads(threads_arg)
+    except ValueError as e:
+        _err(str(e))
+        return 2
+
+    single = len(files) == 1 and files[0][0] == (name,)
+    base = root
+    if not single:
+        cand = os.path.join(root, name)
+        base = cand if os.path.isdir(cand) else root     # ROOT may already be the content folder
+
+    ph = (piece_len // _BT_BLOCK).bit_length() - 1
+    zero_piece = _BT_Z0
+    for _ in range(ph):
+        zero_piece = hashlib.sha256(zero_piece + zero_piece).digest()
+
+    # the torrent must agree with itself before any data is read
+    problems = []
+    layer_of = {}
+    for parts, length, proot in files:
+        if length > piece_len:
+            layer = layers.get(proot) if isinstance(layers, dict) else None
+            npieces = -(-length // piece_len)
+            if not isinstance(layer, bytes) or len(layer) != 32 * npieces:
+                problems.append((parts, "piece layer missing or the wrong size"))
+                continue
+            hs = [layer[i:i + 32] for i in range(0, len(layer), 32)]
+            if _bt_merkle(hs, _bt_pow2ceil(npieces), zero_piece) != proot:
+                problems.append((parts, "piece layer does not hash to 'pieces root' (corrupt torrent)"))
+                continue
+            layer_of[proot] = layer
+    bad_files = {p for p, _ in problems}
+
+    total = sum(l for p, l, _ in files if p not in bad_files)
+    if not quiet:
+        def _hdr(label, value):
+            sys.stderr.write(f"{C.GREY}{label:<14}{C.RESET}{C.WHITE}{value}{C.RESET}\n")
+        _hdr("verify", torrent_path)
+        _hdr("torrent", f"BitTorrent v2 ({'hybrid' if b'files' in info or b'length' in info else 'pure v2'}), name {name!r}")
+        _hdr("root", base)
+        _hdr("files", f"{len(files):,}")
+        _hdr("size", f"{Progress._fmt_size(total)}  ({total:,} bytes)")
+        _hdr("piece_size", Progress._fmt_size(piece_len))
+        _hdr("threads", f"{threads_n}")
+        _hdr("hash_alg", f"{C.PURPLE}sha256 (merkle, 16 KiB leaves){C.RESET}")
+
+    prog = Progress(total, 0, piece_len, enabled=not quiet)
+    results = []
+    t0 = time.monotonic()
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=threads_n)
+    try:
+        if not quiet:
+            prog.start()
+        for parts, length, proot in files:
+            if parts in bad_files:
+                continue
+            fpath = os.path.join(base, name) if single else os.path.join(base, *parts)
+            results.append((parts, length, _bt_check_file(
+                fpath, length, proot, layer_of.get(proot), piece_len, ex, threads_n * 2, prog)))
+    except KeyboardInterrupt:
+        ex.shutdown(wait=False, cancel_futures=True)
+        if not quiet:
+            prog.stop()
+        _err("interrupted")
+        return 130
+    finally:
+        ex.shutdown(wait=True, cancel_futures=True)
+        if not quiet:
+            prog.stop()
+    elapsed = time.monotonic() - t0
+
+    n_ok = 0
+    n_bad = len(problems)
+    for parts, why in problems:
+        sys.stdout.write(f"{C.RED}TORRENT{C.RESET} {'/'.join(parts)}  {why}\n")
+    for parts, length, (status, detail, bad) in results:
+        if status == 'OK':
+            n_ok += 1
+            continue
+        n_bad += 1
+        extra = detail
+        if bad:
+            shown = ','.join(str(i) for i in bad[:8]) + (f",... (+{len(bad) - 8})" if len(bad) > 8 else '')
+            extra = f"{len(bad)} bad piece(s): {shown}"
+        sys.stdout.write(f"{C.RED}{status:<7}{C.RESET} {'/'.join(parts)}  {extra}\n")
+    sys.stdout.flush()
+    verdict = f"{C.GREEN}PASS{C.RESET}" if n_bad == 0 else f"{C.RED}FAIL{C.RESET}"
+    rate = total / elapsed / (1 << 20) if elapsed > 0 else 0.0
+    sys.stderr.write(f"{C.GREY}result{C.RESET}        {verdict}  {C.WHITE}{n_ok:,} ok, {n_bad:,} bad"
+                     f" of {len(files):,} files  ({elapsed:.1f} s, {rate:,.0f} MiB/s){C.RESET}\n")
+    return 0 if n_bad == 0 else 1
+
+
 def _non_flag(s):
     if s.startswith('-'):
         raise argparse.ArgumentTypeError(
@@ -2221,7 +2506,8 @@ def _main(argv):
     p = argparse.ArgumentParser(
         prog='manifest.py',
         usage=("manifest.py --source PATH... --dest FILE|ram [options]\n"
-               "       manifest.py --manisource MANIFEST ROOT [options]"),
+               "       manifest.py --manisource MANIFEST ROOT [options]\n"
+               "       manifest.py --torrent TORRENT ROOT [options]"),
         description=(
             "Build or verify a manifest: a byte-offset piece list with a "
             "hash per piece plus a full hash.\n\n"
@@ -2280,6 +2566,10 @@ def _main(argv):
     g.add_argument('--manisource', nargs=2, default=None,
                    type=_non_flag, metavar=('MANIFEST', 'ROOT'),
                    help="Re-hash ROOT and compare against MANIFEST.")
+    g.add_argument('--torrent', nargs=2, default=None,
+                   type=_non_flag, metavar=('TORRENT', 'ROOT'),
+                   help="Verify ROOT against a BitTorrent v2 / hybrid .torrent (BEP 52). "
+                        "ROOT contains the torrent's folder (or file). Uses --threads and --quiet.")
     g.add_argument('--ignore-version', action='store_true',
                    help="Skip the format_version check.")
     g.add_argument('--trust-embedded-map', action='store_true',
@@ -2365,6 +2655,12 @@ def _main(argv):
             if not args.quiet:
                 sys.stderr.write(f"{C.GREY}wrote {C.WHITE}{len(packed):,}{C.RESET}{C.GREY} bytes to {C.WHITE}{args.dest}{C.RESET}\n")
         return 0
+
+    if args.torrent:
+        if args.source or args.manisource:
+            _err("--torrent cannot be combined with --source or --manisource", 'mutually_exclusive')
+            return 2
+        return _verify_torrent(args.torrent[0], args.torrent[1], args.threads, args.quiet)
 
     if args.manisource:
         if args.source:
