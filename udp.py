@@ -127,6 +127,23 @@ def pct_arg(s: str) -> float:
     return v
 
 
+def _gso_selftest() -> Optional[str]:
+    """None if UDP_SEGMENT really splits one sendmsg into several datagrams (Linux 4.18+), else why not. Older kernels
+    accept the option and send ONE big datagram (IP-fragmented), which the receiver reads as a single block."""
+    if not sys.platform.startswith("linux"):
+        return "not Linux"
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rx, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as tx:
+            rx.bind(("127.0.0.1", 0))
+            rx.settimeout(0.5)
+            tx.connect(rx.getsockname())
+            tx.sendmsg([bytes(32)], [(SOL_UDP, UDP_SEGMENT, struct.pack("=H", 16))])
+            n = len(rx.recv(64))
+    except OSError as e:
+        return f"self-test failed ({e})"
+    return None if n == 16 else f"this kernel ignores UDP_SEGMENT (one {n} B datagram arrived instead of two 16 B)"
+
+
 class Adapt:
     """Sender-side adaptive rate (--adapt on, the default; --rate is the ceiling). The receiver never says "slow down",
     but every lost datagram comes back as a resend request, so requested blocks / blocks sent is the loss signal.
@@ -847,10 +864,9 @@ class Tx:
         # let the OS pick the port; bind the wildcard so a datagram addressed to
         # any local address (LAN, VPN, ...) on that port reaches this socket
         self.sock.bind(("::" if family == socket.AF_INET6 else "0.0.0.0", 0))
-        try:
-            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8 << 20)
-        except OSError:
-            pass
+        # SO_SNDBUF is left at the OS default on purpose: a full send buffer is what makes send() block, which paces the
+        # sender to the link. A large one (this used to ask 8 MiB) lets the sender outrun the Wi-Fi queue and lose
+        # 15-60% of the datagrams (udp_probe.py, phone -> PC).
         self.errq = False
         if reroute:
             self.errq = self._enable_errqueue()
@@ -866,7 +882,8 @@ class Tx:
         self.port = self.sock.getsockname()[1]
         self.local = (my_ip, self.port)             # what the receiver will see us as
         self.local_wire = addr_to_wire(self.local)
-        self.gso_ok = sys.platform.startswith("linux")
+        self.gso_why = _gso_selftest()
+        self.gso_ok = self.gso_why is None
         self.gso_note = None
         self._cm = [(SOL_UDP, UDP_SEGMENT, struct.pack("=H", slot))]
         if DEBUG:
@@ -1390,6 +1407,8 @@ class SenderRun:
                          f"{self.total} blocks in {self.plan.piece_count} piece(s)")
         out.log("send path   : " + ("GSO sendmsg+UDP_SEGMENT" if self.tx.gso_ok and self.batch > 1
                                      else "send() loop"))
+        if self.tx.gso_why and sys.platform.startswith("linux"):
+            out.log(f"note: GSO not used: {self.tx.gso_why}")
         info = {
             "mode": "sender", "manifest": self.manifest_src, "root": a.root,
             "piece_size": plan.piece_size, "piece_count": plan.piece_count,

@@ -63,6 +63,62 @@ impl AtomF {
     }
 }
 
+// ── GSO ────────────────────────────────────────────────────────────────
+
+/// One `sendmsg` with a UDP_SEGMENT control message: the kernel cuts `buf` into `seg`-byte datagrams.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn gso_sendmsg(fd: std::os::fd::RawFd, buf: &[u8], seg: u16, to: Option<&socket2::SockAddr>) -> io::Result<()> {
+    const SOL_UDP: libc::c_int = 17;
+    const UDP_SEGMENT: libc::c_int = 103;
+    unsafe {
+        let mut iov = libc::iovec { iov_base: buf.as_ptr() as *mut libc::c_void, iov_len: buf.len() };
+        let mut cbuf = [0u64; 4]; // CMSG_SPACE(2) is 24 on 64-bit, 20 on 32-bit
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        if let Some(name) = to {
+            msg.msg_name = name.as_ptr() as *mut libc::c_void;
+            msg.msg_namelen = name.len();
+        }
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+        msg.msg_controllen = libc::CMSG_SPACE(2) as _;
+        let cm = libc::CMSG_FIRSTHDR(&msg);
+        (*cm).cmsg_level = SOL_UDP;
+        (*cm).cmsg_type = UDP_SEGMENT;
+        (*cm).cmsg_len = libc::CMSG_LEN(2) as _;
+        std::ptr::copy_nonoverlapping(seg.to_ne_bytes().as_ptr(), libc::CMSG_DATA(cm), 2);
+        if libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL) < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Ok if UDP_SEGMENT really splits one sendmsg into several datagrams (Linux 4.18+). Older kernels (many Android
+/// phones run 4.14) accept the option and send ONE big IP-fragmented datagram, which the receiver reads as a single
+/// block: 51 of every 52 blocks silently vanish. Checked once at start-up over loopback.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn gso_selftest() -> Result<(), String> {
+    use std::os::fd::AsRawFd;
+    let bind = || UdpSocket::bind(("127.0.0.1", 0)).map_err(|e| format!("self-test socket: {e}"));
+    let (rx, tx) = (bind()?, bind()?);
+    rx.set_read_timeout(Some(Duration::from_millis(500))).ok();
+    tx.connect(rx.local_addr().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    gso_sendmsg(tx.as_raw_fd(), &[0u8; 32], 16, None).map_err(|e| format!("self-test sendmsg failed ({e})"))?;
+    let mut got = [0u8; 64];
+    match rx.recv(&mut got) {
+        Ok(16) => Ok(()),
+        Ok(n) => Err(format!("this kernel ignores UDP_SEGMENT (one {n} B datagram arrived instead of two 16 B)")),
+        Err(e) => Err(format!("self-test receive failed ({e})")),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn gso_selftest() -> Result<(), String> {
+    Err("not Linux".into())
+}
+
 // ── pacing ─────────────────────────────────────────────────────────────
 
 /// `--rate` pacing (spec 4.1): per batch `next_t = max(next_t, now) + n*(slot+28)/rate`. 28 also for IPv6 (parity).
@@ -268,6 +324,7 @@ struct Tx {
     errq: bool,
     gso_ok: AtomicBool,
     gso_note: Mutex<Option<String>>,
+    gso_why: Option<String>, // why the start-up self-test turned GSO off (None: GSO verified, or not Linux)
 }
 
 impl Tx {
@@ -299,6 +356,10 @@ impl Tx {
             sock.local_addr()?.ip()
         };
         let local = SocketAddr::new(my_ip, port);
+        let gso_why = gso_selftest().err();
+        if let Some(w) = &gso_why {
+            crate::dbg_line!("GSO not used: {w}");
+        }
         Ok(Tx {
             sock,
             dest,
@@ -308,8 +369,9 @@ impl Tx {
             local,
             local_wire: addr_to_wire(&local),
             errq,
-            gso_ok: AtomicBool::new(cfg!(any(target_os = "linux", target_os = "android"))),
+            gso_ok: AtomicBool::new(gso_why.is_none()),
             gso_note: Mutex::new(None),
+            gso_why,
         })
     }
 
@@ -380,33 +442,8 @@ impl Tx {
     /// One sendmsg carrying `buf.len() / slot` segments (UDP_SEGMENT = slot).
     fn gso_send(&self, buf: &[u8]) -> io::Result<()> {
         use std::os::fd::AsRawFd;
-        const SOL_UDP: libc::c_int = 17;
-        const UDP_SEGMENT: libc::c_int = 103;
-        unsafe {
-            let mut iov = libc::iovec { iov_base: buf.as_ptr() as *mut libc::c_void, iov_len: buf.len() };
-            let mut cbuf = [0u64; 4]; // CMSG_SPACE(2) is 24 on 64-bit, 20 on 32-bit
-            let mut msg: libc::msghdr = std::mem::zeroed();
-            let name = socket2::SockAddr::from(self.dest);
-            if self.reroute {
-                msg.msg_name = name.as_ptr() as *mut libc::c_void;
-                msg.msg_namelen = name.len();
-            }
-            msg.msg_iov = &mut iov;
-            msg.msg_iovlen = 1;
-            msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
-            msg.msg_controllen = libc::CMSG_SPACE(2) as _;
-            let cm = libc::CMSG_FIRSTHDR(&msg);
-            (*cm).cmsg_level = SOL_UDP;
-            (*cm).cmsg_type = UDP_SEGMENT;
-            (*cm).cmsg_len = libc::CMSG_LEN(2) as _;
-            std::ptr::copy_nonoverlapping((self.slot as u16).to_ne_bytes().as_ptr(), libc::CMSG_DATA(cm), 2);
-            let r = libc::sendmsg(self.sock.as_raw_fd(), &msg, libc::MSG_NOSIGNAL);
-            if r < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        }
+        let name = socket2::SockAddr::from(self.dest);
+        gso_sendmsg(self.sock.as_raw_fd(), buf, self.slot as u16, self.reroute.then_some(&name))
     }
 
     /// Reroute mode: read the queued ICMP errors; returns how many were "connection refused".
@@ -1333,6 +1370,9 @@ fn run_sender(sh: Arc<Shared>) -> i32 {
     );
     let gso = sh.tx.gso_ok.load(Relaxed) && sh.batch > 1;
     note(&format!("send path   : {}", if gso { "GSO sendmsg+UDP_SEGMENT" } else { "send() loop" }));
+    if let Some(w) = sh.tx.gso_why.as_ref().filter(|_| cfg!(any(target_os = "linux", target_os = "android"))) {
+        note(&format!("note: GSO not used: {w}"));
+    }
     emit(
         "start",
         json!({

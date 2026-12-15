@@ -105,7 +105,25 @@ def send_run(a, run, host, port, rate, burst, sndbuf):
           f"send errors {errs}")
 
 
+def gso_selftest():
+    """None if UDP_SEGMENT really splits one sendmsg into several datagrams (Linux 4.18+), else why not. Older kernels
+    accept the option and send one big IP-fragmented datagram: the receiver then sees 1 datagram per burst."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rx, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as tx:
+            rx.bind(("127.0.0.1", 0))
+            rx.settimeout(0.5)
+            tx.connect(rx.getsockname())
+            tx.sendmsg([bytes(32)], [(socket.SOL_UDP, UDP_SEGMENT, struct.pack("=H", 16))])
+            n = len(rx.recv(64))
+    except OSError as e:
+        return f"self-test failed ({e})"
+    return None if n == 16 else f"this kernel ignores UDP_SEGMENT (one {n} B datagram arrived instead of two 16 B)"
+
+
 def cmd_send(a):
+    why = gso_selftest()
+    print("GSO self-test:", "ok, this kernel segments" if not why else f"FAILED: {why}. Burst runs below send ONE big "
+          "fragmented datagram per burst; expect ~98% 'loss' there (the receiver counts one datagram per burst).")
     host, _, port = a.dest.rpartition(":")
     if a.matrix:
         rates = [float(x) for x in a.rates.split(",")]
