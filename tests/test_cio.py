@@ -1,643 +1,567 @@
-"""
-Test suite for cio.py.
-
-Organised to match the corrections listed in cio.py's own module docstring
-- each SPEC FIX has at least one test that would fail if the fix were
-reverted to the spec's literal wording, not just a test that happens to
-pass either way. File-mutating tests use tempfile.TemporaryDirectory and
-real (small) files - no mocked filesystem - since these are exactly the
-"mission-critical" paths (does a failed move actually keep your source
-file?) where a mock could hide a real bug.
-
-Run with:  python3 -m pytest test_cio.py -v
-"""
-import os
+#!/usr/bin/env python3
+"""Tests for cio.py (engine + CLI) and cio.pyw (locked rows, check/plan/run). Run:  python tests/test_cio.py
+The GUI part needs tkinter and a display (on Linux CI: xvfb-run -a python tests/test_cio.py); it is skipped otherwise.
+Real files in a temp folder; elevation is simulated (a normal run may already be root/admin)."""
+import importlib.machinery
+import importlib.util
 import json
-import hashlib
-import argparse
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
 import threading
-from pathlib import Path
-
-import pytest
-
-import cio
-
-
-# =============================================================================
-# helpers
-# =============================================================================
-
-def mk(root: str, rel: str, content: str = "x") -> str:
-    p = os.path.join(root, rel)
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    with open(p, "w") as f:
-        f.write(content)
-    return p
-
-
-@pytest.fixture
-def tmp(tmp_path: Path) -> str:
-    return str(tmp_path)
-
-
-def run_pairs(pairs, control, **engine_kwargs) -> "cio.RunResult":
-    cio.resolve_pairs(pairs, control)
-    engine = cio.CioEngine(cio.Project(control, pairs), on_log=lambda m: None, **engine_kwargs)
-    return engine.run()
-
-
-# =============================================================================
-# Lexer
-# =============================================================================
-
-class TestLexer:
-    def test_comment_stripped_outside_quotes(self):
-        assert cio.strip_comment("copy # trailing") == "copy "
-
-    def test_comment_not_stripped_inside_quotes(self):
-        assert cio.strip_comment('"a # b" copy') == '"a # b" copy'
-
-    def test_semicolon_glued_to_word_is_own_token(self):
-        toks = [t.text for t in cio.tokenize("fail=true; skip")]
-        assert toks == ["fail=true", ";", "skip"]
-
-    def test_quoted_windows_path_backslash_preserved(self):
-        toks = cio.tokenize(r'"C:\Projects\*.log" copy')
-        assert toks[0].text == r"C:\Projects\*.log"
-
-    def test_quoted_value_glued_to_prefix_keeps_spaces(self):
-        toks = cio.tokenize('VAR="Vacation Pics"')
-        assert toks[0].text == "VAR=Vacation Pics"
-
-    def test_unrecognised_escape_passes_through_literally(self):
-        # \P is not \" or \\, so both chars must survive unchanged - a
-        # strict "bad escape" error here would break every Windows path
-        # example in the spec.
-        toks = cio.tokenize(r'"C:\Projects"')
-        assert toks[0].text == r"C:\Projects"
-
-    def test_continuation_strips_leading_ws_of_next_line_only(self):
-        out = cio.join_continuations("move preserve \\\n  fail=true\nsecond")
-        assert out == ["move preserve fail=true", "second"]
-
-    def test_var_equals_fully_quoted_is_not_the_marker(self):
-        # "VAR=foo" (whole token quoted) must NOT be treated as the VAR=
-        # marker - unquoted_at() must distinguish this from an unquoted
-        # VAR=foo token.
-        line = '"src" copy "VAR=foo"'
-        toks = cio.tokenize(line)
-        var_tok = toks[2]
-        assert var_tok.text == "VAR=foo"
-        assert not cio.unquoted_at(line, var_tok.start, "VAR=")
-
-
-# =============================================================================
-# Control Group parser + SPEC FIX #4 (create-options), #5 (glob), #6 (GLOBAL)
-# =============================================================================
-
-class TestControlGroup:
-    def test_var_def_and_create_no_semicolon_required(self, tmp):
-        # SPEC FIX #4: spec's own example omits the ';' the formal grammar
-        # would require before the first create-option.
-        cg = cio.parse_control_lines([
-            f"@{tmp}/Backups VAR=Bkp",
-            "@$Bkp create create_skip",
-        ])
-        assert cg.aliases["Bkp"] == os.path.join(tmp, "Backups")
-        assert cg.creates[0].options.mode == "skip"
-
-    def test_str_var_skips_expansion(self, tmp):
-        os.environ["CIO_TEST_XYZ"] = "should-not-appear"
-        cg = cio.parse_control_lines(["@%CIO_TEST_XYZ% STR=Literal"])
-        assert cg.aliases["Literal"] == "%CIO_TEST_XYZ%"
-
-    def test_default_conflict(self):
-        cg = cio.parse_control_lines(["DEFAULT conflict=rename"])
-        assert cg.default_conflict == "rename"
-
-    def test_default_conflict_builtin_default_is_skip(self):
-        cg = cio.parse_control_lines([])
-        assert cg.default_conflict == "skip"
-
-    def test_noparallel_source_and_dest(self):
-        cg = cio.parse_control_lines([
-            "NOPARALLEL source=C:\\Projects",
-            "NOPARALLEL dest=D:\\Out",
-        ])
-        assert cg.noparallel_source == ["C:\\Projects"]
-        assert cg.noparallel_dest == ["D:\\Out"]
-
-    def test_global_fail_stop(self):
-        # SPEC FIX #6: spelled fail_stop=, not fail=, to avoid colliding
-        # with the operation-scope fail=true (opposite meaning).
-        cg = cio.parse_control_lines(["GLOBAL fail_stop=true"])
-        assert cg.fail_stop is True
-
-    def test_unrecognised_line_raises(self):
-        with pytest.raises(cio.ParseError):
-            cio.parse_control_lines(["this is not valid"])
-
-    def test_glob_zero_matches_is_hard_error_for_var_def(self, tmp):
-        # SPEC FIX #5: no silent fallback to the raw (asterisk-containing)
-        # string. Resolution is eager (@ expressions "are resolved
-        # immediately" per spec), so this fires during parsing itself.
-        with pytest.raises(cio.ResolutionError):
-            cio.parse_control_lines([f"@{tmp}/nothing_here_* VAR=X"])
-
-    def test_glob_ambiguous_match_is_hard_error(self, tmp):
-        os.makedirs(f"{tmp}/driveA")
-        os.makedirs(f"{tmp}/driveB")
-        with pytest.raises(cio.ResolutionError):
-            cio.parse_control_lines([f"@{tmp}/drive* VAR=X"])
-
-    def test_create_target_is_never_globbed(self, tmp):
-        # SPEC FIX #5: a 'create' path-expr must be usable even though it
-        # doesn't exist yet and may contain characters that would look like
-        # glob metacharacters (here '[1]') if evaluated - it's always
-        # literal. Uses create-dir's own path-expr directly (no VAR= step)
-        # so the VAR= assignment's own glob-check (appropriate there,
-        # since VAR= means "locate something existing") doesn't confound
-        # what's being tested here.
-        cg = cio.parse_control_lines([f"@{tmp}/Backups[1] create"])
-        cio.resolve_control(cg)
-        assert os.path.isdir(f"{tmp}/Backups[1]")
-
-    def test_create_file_in_the_way_default_raises(self, tmp):
-        open(f"{tmp}/blocked", "w").write("x")
-        cg = cio.parse_control_lines([f"@{tmp}/blocked VAR=X", "@$X create"])
-        with pytest.raises(cio.CioError):
-            cio.resolve_control(cg)
-
-    def test_create_rename_moves_blocking_file_aside(self, tmp):
-        open(f"{tmp}/blocked", "w").write("original")
-        cg = cio.parse_control_lines([f"@{tmp}/blocked VAR=X", "@$X create create_rename"])
-        cio.resolve_control(cg)
-        assert os.path.isdir(f"{tmp}/blocked")
-        assert open(f"{tmp}/blocked (1)").read() == "original"
-
-    def test_trailing_tokens_after_var_def_rejected(self, tmp):
-        # The exact typo the tests above originally made: VAR= and create
-        # combined on one line used to silently drop the 'create' half.
-        with pytest.raises(cio.ParseError):
-            cio.parse_control_lines([f"@{tmp}/x VAR=Bkp create"])
-
-
-# =============================================================================
-# Source / Dest line parser
-# =============================================================================
-
-class TestSourceDest:
-    def test_var_extracted_from_end_of_line(self):
-        src, actions, var = cio.parse_source_line(
-            'src sudo move preserve fail=true; skip VAR=logs', 1)
-        assert var == "logs"
-        assert [a.name for a in actions] == ["move", "skip"]
-        assert actions[0].elevate == "sudo"
-        assert actions[0].fail_ok is True
-        assert actions[0].options == {"preserve": True}
-
-    def test_dest_subpath_mismatch_raises(self):
-        with pytest.raises(cio.ResolutionError):
-            cio.build_pair('src copy VAR=logs', '$Bkp other', 1)
-
-    def test_dest_subpath_match_with_quotes_and_spaces_ok(self):
-        pair = cio.build_pair('src copy VAR="Vacation Pics"', '$Media "Vacation Pics"', 1)
-        assert pair.dest_subpath == "Vacation Pics"
-
-    def test_needs_dest_but_dest_is_dash_raises(self):
-        with pytest.raises(cio.ParseError):
-            cio.build_pair('src copy', '-', 1)
-
-    def test_no_dest_needed_dest_dash_ok(self):
-        pair = cio.build_pair('src delete', '-', 1)
-        assert pair.dest_is_none is True
-
-    def test_external_command_arg_parsing(self):
-        _src, actions, _var = cio.parse_source_line(
-            'src copy; || arg:"echo hi"', 1)
-        assert actions[1].trigger == "||"
-        assert actions[1].cmd == "echo hi"
-
-    def test_and_or_without_arg_is_error(self):
-        with pytest.raises(cio.ParseError):
-            cio.parse_source_line('src copy; || copy', 1)
-
-
-# =============================================================================
-# Dependency graph - SPEC FIX #1 (no symmetric cycle) and #2 (NOPARALLEL barrier)
-# =============================================================================
-
-class TestDependencyGraph:
-    def test_siblings_sharing_exact_dest_dir_do_not_cycle(self, tmp):
-        os.makedirs(f"{tmp}/A"); os.makedirs(f"{tmp}/B")
-        mk(tmp, "A/f1.txt"); mk(tmp, "B/f2.txt")
-        cg = cio.parse_control_lines([f"@{tmp}/Bkp VAR=Bkp"])
-        cio.resolve_control(cg)
-        pairs = [
-            cio.build_pair(f'"{tmp}/A/*" copy VAR=shared', '$Bkp shared', 1),
-            cio.build_pair(f'"{tmp}/B/*" copy VAR=shared', '$Bkp shared', 2),
-        ]
-        cio.resolve_pairs(pairs, cg)
-        deps = cio.build_dependency_graph(pairs, cg)
-        # must be resolvable (no cycle) - this raises if it isn't
-        batches = cio.topological_batches(deps, len(pairs))
-        assert batches == [[0], [1]]
-
-    def test_nested_dest_depends_on_earlier_only(self, tmp):
-        os.makedirs(f"{tmp}/A"); os.makedirs(f"{tmp}/B")
-        mk(tmp, "A/f1.txt"); mk(tmp, "B/f2.txt")
-        cg = cio.parse_control_lines([f"@{tmp}/Bkp VAR=Bkp"])
-        cio.resolve_control(cg)
-        pairs = [
-            cio.build_pair(f'"{tmp}/A/*" copy VAR=shared', '$Bkp shared', 1),
-            cio.build_pair(f'"{tmp}/B/*" copy VAR="shared/nested"', '$Bkp "shared/nested"', 2),
-        ]
-        cio.resolve_pairs(pairs, cg)
-        deps = cio.build_dependency_graph(pairs, cg)
-        assert deps[1] == {0}
-        assert deps[0] == set()
-
-    def test_noparallel_is_a_full_barrier(self, tmp):
-        # A pair AFTER a NOPARALLEL-tagged pair, with NO directory overlap,
-        # must still be forced to wait - "depends on all previous nodes"
-        # alone (the literal spec wording) would not achieve this.
-        for d in ("A", "B"):
-            os.makedirs(f"{tmp}/{d}")
-            mk(tmp, f"{d}/f.txt")
-        cg = cio.parse_control_lines([
-            f"@{tmp}/Bkp VAR=Bkp",
-            f"NOPARALLEL dest={tmp}/Bkp/np",
-        ])
-        cio.resolve_control(cg)
-        pairs = [
-            cio.build_pair(f'"{tmp}/A/*" copy VAR=np', '$Bkp np', 1),
-            cio.build_pair(f'"{tmp}/B/*" copy VAR=unrelated', '$Bkp unrelated', 2),
-        ]
-        cio.resolve_pairs(pairs, cg)
-        deps = cio.build_dependency_graph(pairs, cg)
-        batches = cio.topological_batches(deps, len(pairs))
-        assert batches == [[0], [1]]
-
-    def test_unrelated_dirs_run_in_same_batch(self, tmp):
-        for d in ("A", "B"):
-            os.makedirs(f"{tmp}/{d}")
-            mk(tmp, f"{d}/f.txt")
-        cg = cio.parse_control_lines([f"@{tmp}/Bkp VAR=Bkp"])
-        cio.resolve_control(cg)
-        pairs = [
-            cio.build_pair(f'"{tmp}/A/*" copy VAR=x', '$Bkp x', 1),
-            cio.build_pair(f'"{tmp}/B/*" copy VAR=y', '$Bkp y', 2),
-        ]
-        cio.resolve_pairs(pairs, cg)
-        deps = cio.build_dependency_graph(pairs, cg)
-        assert cio.topological_batches(deps, len(pairs)) == [[0, 1]]
-
-
-# =============================================================================
-# Engine: operations
-# =============================================================================
-
-class TestOperations:
-    def test_copy_preserves_directory_structure(self, tmp):
-        mk(tmp, "src/a/1.txt", "one")
-        mk(tmp, "src/b/2.txt", "two")
-        cg = cio.parse_control_lines([f"@{tmp}/dst VAR=Dst"])
-        cio.resolve_control(cg)
-        pairs = [cio.build_pair(f'"{tmp}/src" copy', '$Dst out', 1)]
-        res = run_pairs(pairs, cg)
-        assert res.succeeded == 2 and res.failed == 0
-        assert open(f"{tmp}/dst/out/a/1.txt").read() == "one"
-
-    def test_copy_flat_ignores_structure(self, tmp):
-        mk(tmp, "src/a/1.txt", "one")
-        cg = cio.parse_control_lines([f"@{tmp}/dst VAR=Dst"])
-        cio.resolve_control(cg)
-        pairs = [cio.build_pair(f'"{tmp}/src" copy flat', '$Dst out', 1)]
-        run_pairs(pairs, cg)
-        assert os.path.exists(f"{tmp}/dst/out/1.txt")
-
-    def test_move_never_deletes_source_on_failed_verify(self, tmp, monkeypatch):
-        srcfile = mk(tmp, "src/f.txt", "important")
-        cg = cio.parse_control_lines([f"@{tmp}/dst VAR=Dst"])
-        cio.resolve_control(cg)
-        pairs = [cio.build_pair(f'"{tmp}/src" move checksum', '$Dst out', 1)]
-        cio.resolve_pairs(pairs, cg)
-        engine = cio.CioEngine(cio.Project(cg, pairs), on_log=lambda m: None)
-        engine._compare = lambda src, dest, checksum: (False, "simulated corruption")
-        res = engine.run()
-        assert res.failed == 1
-        assert os.path.exists(srcfile), "source must survive a failed verification"
-
-    def test_move_deletes_source_on_success(self, tmp):
-        srcfile = mk(tmp, "src/f.txt", "data")
-        cg = cio.parse_control_lines([f"@{tmp}/dst VAR=Dst"])
-        cio.resolve_control(cg)
-        pairs = [cio.build_pair(f'"{tmp}/src" move checksum', '$Dst out', 1)]
-        res = run_pairs(pairs, cg)
-        assert res.succeeded == 1
-        assert not os.path.exists(srcfile)
-        assert open(f"{tmp}/dst/out/f.txt").read() == "data"
-
-    def test_conflict_rename_keeps_both_files(self, tmp):
-        mk(tmp, "src/f.txt", "NEW")
-        mk(tmp, "dst/f.txt", "OLD")
-        cg = cio.parse_control_lines([f"@{tmp}/dst VAR=Dst"])
-        cio.resolve_control(cg)
-        pairs = [cio.build_pair(f'"{tmp}/src" copy conflict=rename', '$Dst', 1)]
-        run_pairs(pairs, cg)
-        assert open(f"{tmp}/dst/f.txt").read() == "OLD"
-        assert open(f"{tmp}/dst/f (1).txt").read() == "NEW"
-
-    def test_conflict_skip_leaves_existing_untouched(self, tmp):
-        mk(tmp, "src/f.txt", "NEW")
-        mk(tmp, "dst/f.txt", "OLD")
-        cg = cio.parse_control_lines([f"@{tmp}/dst VAR=Dst"])
-        cio.resolve_control(cg)
-        pairs = [cio.build_pair(f'"{tmp}/src" copy conflict=skip', '$Dst', 1)]
-        run_pairs(pairs, cg)
-        assert open(f"{tmp}/dst/f.txt").read() == "OLD"
-
-    def test_conflict_overwrite(self, tmp):
-        mk(tmp, "src/f.txt", "NEW")
-        mk(tmp, "dst/f.txt", "OLD")
-        cg = cio.parse_control_lines([f"@{tmp}/dst VAR=Dst"])
-        cio.resolve_control(cg)
-        pairs = [cio.build_pair(f'"{tmp}/src" copy conflict=overwrite', '$Dst', 1)]
-        run_pairs(pairs, cg)
-        assert open(f"{tmp}/dst/f.txt").read() == "NEW"
-
-    def test_hardlink(self, tmp):
-        srcfile = mk(tmp, "src/f.txt", "data")
-        cg = cio.parse_control_lines([f"@{tmp}/dst VAR=Dst"])
-        cio.resolve_control(cg)
-        pairs = [cio.build_pair(f'"{tmp}/src" hardlink', '$Dst', 1)]
-        run_pairs(pairs, cg)
-        assert os.path.samefile(srcfile, f"{tmp}/dst/f.txt")
-
-    def test_symlink(self, tmp):
-        srcfile = mk(tmp, "src/f.txt", "data")
-        cg = cio.parse_control_lines([f"@{tmp}/dst VAR=Dst"])
-        cio.resolve_control(cg)
-        pairs = [cio.build_pair(f'"{tmp}/src" symlink', '$Dst', 1)]
-        run_pairs(pairs, cg)
-        assert os.path.islink(f"{tmp}/dst/f.txt")
-        assert os.readlink(f"{tmp}/dst/f.txt") == srcfile
-
-    def test_delete(self, tmp):
-        f = mk(tmp, "src/f.txt", "gone-soon")
-        cg = cio.parse_control_lines([])
-        cio.resolve_control(cg)
-        pairs = [cio.build_pair(f'"{tmp}/src/f.txt" delete', '-', 1)]
-        run_pairs(pairs, cg)
-        assert not os.path.exists(f)
-
-    def test_verify_size_mismatch_fails(self, tmp):
-        mk(tmp, "src/f.txt", "aaaaa")
-        mk(tmp, "dst/f.txt", "bb")
-        cg = cio.parse_control_lines([f"@{tmp}/dst VAR=Dst"])
-        cio.resolve_control(cg)
-        pairs = [cio.build_pair(f'"{tmp}/src" verify', '$Dst', 1)]
-        res = run_pairs(pairs, cg)
-        assert res.failed == 1
-
-    def test_rename_regex(self, tmp):
-        mk(tmp, "src/report.tmp", "data")
-        cg = cio.parse_control_lines([])
-        cio.resolve_control(cg)
-        pairs = [cio.build_pair(
-            f'"{tmp}/src/report.tmp" rename pattern="^(.*)\\.tmp$" replacement="\\1.bak"', '-', 1)]
-        run_pairs(pairs, cg)
-        assert os.path.exists(f"{tmp}/src/report.bak")
-        assert not os.path.exists(f"{tmp}/src/report.tmp")
-
-    def test_sync_copies_missing_and_changed(self, tmp):
-        mk(tmp, "src/new.txt", "new")
-        mk(tmp, "src/changed.txt", "changed-content")
-        mk(tmp, "dst/changed.txt", "old")
-        cg = cio.parse_control_lines([f"@{tmp}/dst VAR=Dst"])
-        cio.resolve_control(cg)
-        pairs = [cio.build_pair(f'"{tmp}/src" sync', '$Dst', 1)]
-        run_pairs(pairs, cg)
-        assert open(f"{tmp}/dst/new.txt").read() == "new"
-        assert open(f"{tmp}/dst/changed.txt").read() == "changed-content"
-
-    def test_sync_mirror_deletes_extras(self, tmp):
-        mk(tmp, "src/keep.txt", "k")
-        mk(tmp, "dst/keep.txt", "old")
-        mk(tmp, "dst/stale.txt", "stale")
-        cg = cio.parse_control_lines([f"@{tmp}/dst VAR=Dst"])
-        cio.resolve_control(cg)
-        pairs = [cio.build_pair(f'"{tmp}/src" sync mirror', '$Dst', 1)]
-        run_pairs(pairs, cg)
-        assert not os.path.exists(f"{tmp}/dst/stale.txt")
-
-    def test_hash_output_file(self, tmp):
-        mk(tmp, "src/a.txt", "hello")
-        cg = cio.parse_control_lines([])
-        cio.resolve_control(cg)
-        outp = f"{tmp}/hashes.txt"
-        pairs = [cio.build_pair(f'"{tmp}/src/a.txt" hash output="{outp}"', '-', 1)]
-        run_pairs(pairs, cg)
-        assert hashlib.sha256(b"hello").hexdigest() in open(outp).read()
-
-    def test_skip_operation_always_succeeds(self, tmp):
-        mk(tmp, "src/f.txt", "x")
-        cg = cio.parse_control_lines([])
-        cio.resolve_control(cg)
-        pairs = [cio.build_pair(f'"{tmp}/src/f.txt" skip', '-', 1)]
-        res = run_pairs(pairs, cg)
-        assert res.succeeded == 1
-
-
-# =============================================================================
-# SPEC FIX #3: $e cleared on any success, not just via a || handler
-# =============================================================================
-
-class TestErrorStateModel:
-    def test_success_after_fail_true_clears_e_before_handler(self, tmp):
-        mk(tmp, "src/f.txt", "data")
-        marker = f"{tmp}/marker.txt"
-        cg = cio.parse_control_lines([f"@{tmp}/dst VAR=Dst"])
-        cio.resolve_control(cg)
-        line = f'"{tmp}/src/f.txt" verify fail=true; copy; || arg:"echo x > \\"{marker}\\""'
-        pairs = [cio.build_pair(line, '$Dst', 1)]
-        res = run_pairs(pairs, cg)
-        assert res.succeeded == 1
-        assert not os.path.exists(marker), \
-            "|| handler fired despite an intervening successful copy (\\$e leaked)"
-
-    def test_handler_fires_when_e_genuinely_still_set(self, tmp):
-        # sanity check the other direction: if the LAST attempted operation
-        # actually failed (no intervening success), the handler must fire.
-        cg = cio.parse_control_lines([])
-        cio.resolve_control(cg)
-        marker = f"{tmp}/marker.txt"
-        pair = cio.Pair(
-            line_no=1, source_raw="x", dest_raw="-", source_pattern="x",
-            actions=[
-                cio.OperationAction(elevate=None, name="verify", options={}, fail_ok=True),
-                cio.ExternalCommand(trigger="||", cmd=f'echo x > "{marker}"'),
-            ],
-            var_literal=None, dest_base_var=None, dest_subpath=None,
-            dest_create=None, dest_is_none=True, needs_dest=False,
-            matched_files=[], base_dir=tmp,
-        )
-        engine = cio.CioEngine(cio.Project(cg, [pair]), on_log=lambda m: None)
-        status = engine._run_file_chain(pair, f"{tmp}/nonexistent_for_verify.txt", 1)
-        assert status == "failed"
-        assert os.path.exists(marker), "|| handler should fire when the chain truly ended in failure"
-
-
-# =============================================================================
-# Resume log
-# =============================================================================
-
-class TestResume:
-    def test_resume_skips_previously_completed_files(self, tmp):
-        mk(tmp, "src/a.txt", "a")
-        mk(tmp, "src/b.txt", "b")
-        cg = cio.parse_control_lines([f"@{tmp}/dst VAR=Dst"])
-        cio.resolve_control(cg)
-        logpath = f"{tmp}/resume.jsonl"
-
-        pairs1 = [cio.build_pair(f'"{tmp}/src" copy', '$Dst', 1)]
-        cio.resolve_pairs(pairs1, cg)
-        cio.CioEngine(cio.Project(cg, pairs1), on_log=lambda m: None,
-                      resume=True, log_path=logpath).run()
-        os.remove(f"{tmp}/dst/a.txt")  # tamper, to prove resume trusts the log
-
-        pairs2 = [cio.build_pair(f'"{tmp}/src" copy', '$Dst', 1)]
-        cio.resolve_pairs(pairs2, cg)
-        res2 = cio.CioEngine(cio.Project(cg, pairs2), on_log=lambda m: None,
-                              resume=True, log_path=logpath).run()
-        assert res2.skipped == 2
-        assert not os.path.exists(f"{tmp}/dst/a.txt")
-
-    def test_resume_log_is_valid_jsonl(self, tmp):
-        mk(tmp, "src/a.txt", "a")
-        cg = cio.parse_control_lines([f"@{tmp}/dst VAR=Dst"])
-        cio.resolve_control(cg)
-        logpath = f"{tmp}/resume.jsonl"
-        pairs = [cio.build_pair(f'"{tmp}/src" copy', '$Dst', 1)]
-        cio.resolve_pairs(pairs, cg)
-        cio.CioEngine(cio.Project(cg, pairs), on_log=lambda m: None,
-                      resume=True, log_path=logpath).run()
-        lines = open(logpath).read().splitlines()
-        assert len(lines) == 1
-        entry = json.loads(lines[0])
-        assert entry["status"] == "success" and entry["pair"] == 1
-
-
-# =============================================================================
-# Concurrency / thread safety
-# =============================================================================
-
-class TestConcurrency:
-    def test_file_level_parallelism_within_a_single_pair(self, tmp):
-        for i in range(20):
-            mk(tmp, f"src/f{i}.txt", str(i))
-        cg = cio.parse_control_lines([f"@{tmp}/dst VAR=Dst"])
-        cio.resolve_control(cg)
-        pairs = [cio.build_pair(f'"{tmp}/src" copy', '$Dst', 1)]
-        res = run_pairs(pairs, cg, threads=8)
-        assert res.succeeded == 20
-        assert len(os.listdir(f"{tmp}/dst")) == 20
-
-    def test_nested_dependency_order_holds_under_threads(self, tmp):
-        for i in range(10):
-            mk(tmp, f"A/f{i}.txt", "a")
-        for i in range(10):
-            mk(tmp, f"B/f{i}.txt", "b")
-        cg = cio.parse_control_lines([f"@{tmp}/dst VAR=Dst"])
-        cio.resolve_control(cg)
-        pairs = [
-            cio.build_pair(f'"{tmp}/A" copy VAR=shared', '$Dst shared', 1),
-            cio.build_pair(f'"{tmp}/B" copy VAR="shared/nested"', '$Dst "shared/nested"', 2),
-        ]
-        res = run_pairs(pairs, cg, threads=8)
-        assert res.succeeded == 20
-        assert len(os.listdir(f"{tmp}/dst/shared/nested")) == 10
-
-    def test_log_output_not_interleaved_under_threads(self, tmp):
-        for i in range(30):
-            mk(tmp, f"src/f{i}.txt", "x")
-        cg = cio.parse_control_lines([f"@{tmp}/dst VAR=Dst"])
-        cio.resolve_control(cg)
-        pairs = [cio.build_pair(f'"{tmp}/src" copy', '$Dst', 1)]
-        cio.resolve_pairs(pairs, cg)
-        lines = []
-        lock = threading.Lock()
-        def on_log(m):
-            with lock:
-                lines.append(m)
-        engine = cio.CioEngine(cio.Project(cg, pairs), on_log=on_log, threads=8)
-        engine.run()
-        copy_lines = [l for l in lines if l.strip().startswith("copy:")]
-        assert len(copy_lines) == 30
-        for l in copy_lines:
-            assert l.count("copy:") == 1  # never two log calls glued together
-
-
-# =============================================================================
-# TOML round-trip / GUI pane parsing
-# =============================================================================
-
-class TestProjectFormats:
-    def test_toml_round_trip(self, tmp):
-        control_lines = [f"@{tmp}/dst VAR=Dst", "DEFAULT conflict=skip"]
-        pair_lines = [(f'"{tmp}/src/*.txt" copy VAR=out', '$Dst out')]
-        path = f"{tmp}/p.toml"
-        cio.write_project_toml(control_lines, pair_lines, path)
-        project = cio.parse_project_toml(path)
-        assert project.control.default_conflict == "skip"
-        assert project.pairs[0].dest_subpath == "out"
-
-    def test_panes_pair_by_position_ignoring_comments(self, tmp):
-        mk(tmp, "A/f.txt"); mk(tmp, "B/f.txt")
-        control_text = f"@{tmp}/dst VAR=Dst"
-        source_text = f"# group 1\n\"{tmp}/A/*\" copy VAR=a\n\"{tmp}/B/*\" copy VAR=b"
-        dest_text = "$Dst a\n$Dst b"
-        project = cio.parse_project_panes(control_text, source_text, dest_text)
-        assert len(project.pairs) == 2
-        assert project.pairs[0].dest_subpath == "a"
-        assert project.pairs[1].dest_subpath == "b"
-
-    def test_panes_mismatched_counts_raise(self):
-        with pytest.raises(cio.ParseError):
-            cio.parse_project_panes("", "a copy\nb copy", "$X y")
-
-
-# =============================================================================
-# CLI (callback-driven, as cio_gui uses it)
-# =============================================================================
-
-class TestCli:
-    def test_cmd_run_via_callbacks(self, tmp):
-        mk(tmp, "src/a.log", "x")
-        cg_path = f"{tmp}/p.toml"
-        cio.write_project_toml(
-            [f"@{tmp}/dst VAR=Bkp"],
-            [(f'"{tmp}/src/*.log" copy', '$Bkp logs')],
-            cg_path)
-        ns = argparse.Namespace(project=cg_path, var=None, dry_run=False,
-                                 resume=False, threads=2, log=None, yes=True)
-        logs = []
-        code, result = cio.cmd_run(ns, on_log=logs.append)
-        assert code == 0
-        assert result.succeeded == 1
-        assert any("copy:" in l for l in logs)
-
-    def test_cmd_validate_invalid_project(self, tmp):
-        bad_path = f"{tmp}/bad.toml"
-        with open(bad_path, "w") as f:
-            f.write("[control]\nlines = ['not a valid line']\n")
-        ns = argparse.Namespace(project=bad_path, var=None)
-        code, project = cio.cmd_validate(ns)
-        assert code == 1 and project is None
-
-    def test_cmd_ops_lists_all_operations(self):
-        logs = []
-        cio.cmd_ops(on_log=logs.append)
-        text = "\n".join(logs)
-        for op in cio.VALID_OPERATIONS:
-            assert op in text
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+import cio  # noqa: E402
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.T = tempfile.mkdtemp(prefix="ciotest_")
+        self.addCleanup(shutil.rmtree, self.T, True)
+
+    def mk(self, rel, text="x"):
+        p = os.path.join(self.T, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write(text)
+        return p
+
+    def rd(self, rel):
+        with open(os.path.join(self.T, rel)) as f:
+            return f.read()
+
+    def ex(self, rel):
+        return os.path.lexists(os.path.join(self.T, rel))
+
+    def run_text(self, text, **kw):
+        proj = cio.load(text.replace("T:", self.T))
+        plan = cio.make_plan(proj)
+        events = []
+        res = cio.run(plan, cio.RunOptions(dry_run=kw.get("dry", False), resume=kw.get("resume", False)), events.append)
+        return plan, res, events
+
+    def bad(self, text, fragment=""):
+        with self.assertRaises(cio.ProjectError) as c:
+            cio.load(text)
+        self.assertIn(fragment, str(c.exception))
+
+
+class Parsing(Base):
+    def test_errors_have_line_numbers(self):
+        self.bad("# c\n\nfoo bar => x", "line 3: unknown word 'bar'")
+        self.bad("a/* copy bogus=1 => x", "unknown option 'bogus='")
+        self.bad("a/* delete => x", "take no destination")
+        self.bad("$Nope/* => x", "undefined variable $Nope")
+        self.bad("a/* copy 'open => x", "unterminated")
+        self.bad("a/* => x", "no 'default do'")
+        self.bad("a/* try => x", "'try' must be followed")
+        self.bad("a/* rename => x", "pattern")
+        self.bad("a/* rename pattern='(' => x", "regex")
+        self.bad("default conflict = maybe", "conflict must be one of")
+        self.bad("a/* copy conflict=nope => x", "conflict must be one of")
+        self.bad("a/* copy depth=0 => x", "depth")
+        self.bad("a/* copy => ", "no destination, and no row above")
+
+    def test_all_errors_reported_at_once(self):
+        try:
+            cio.load("x bogus => y\nz alsobad => y")
+        except cio.ProjectError as e:
+            self.assertEqual(len(e.errors), 2)
+
+    def test_quotes_and_variables(self):
+        p = cio.parse("Win = 'C:\\Users\\me'\nOut = $Win\\out\n\"$Win\\*\" copy => '$Win\\x'\n'a=>b/*' copy => 'dest dir'  # c\n")
+        self.assertEqual(p.errors, [])
+        self.assertEqual(p.rows[0].source, "C:\\Users\\me\\*")
+        self.assertEqual(p.rows[0].dest, "$Win\\x")                     # single quotes: literal
+        self.assertEqual(p.rows[1].source, "a=>b/*")                    # arrow inside quotes is not an arrow
+        self.assertEqual(p.rows[1].dest, "dest dir")
+
+    def test_variable_defined_after_use_and_override(self):
+        p = cio.parse("a/* copy => $D/x\nD = one\n", overrides={"D": "two"})
+        self.assertEqual(p.rows[0].dest, "two/x")
+
+    def test_ditto_and_empty_dest(self):
+        p = cio.parse("default do = copy\na/* => out\nb/* =>\nc/* delete\nd/* =>\n")
+        self.assertEqual([r.dest for r in p.rows[:2]], ["out", "out"])
+        self.assertEqual(p.rows[2].dest_mode, "none")
+        self.assertEqual(p.rows[3].dest, "out")
+
+    def test_defaults_and_options_bind_to_actions(self):
+        p = cio.parse("default do = copy preserve\na/* exclude=*.x depth=2 required serial hidden=no elevate=auto on-error=stop => o\n")
+        r = p.rows[0]
+        self.assertEqual((r.exclude, r.depth, r.required, r.serial, r.hidden, r.elevate, r.on_error),
+                         (["*.x"], 2, True, True, False, "auto", "stop"))
+        self.assertTrue(r.steps[0].opts["preserve"])
+
+    def test_else_and_try_and_run(self):
+        p = cio.parse("a/* try verify ; run shell 'echo hi' ; copy else run 'bad' => o\n")
+        self.assertEqual([(s.kind, s.try_) for s in p.rows[0].steps], [("op", True), ("run", False), ("op", False)])
+        self.assertTrue(p.rows[0].steps[1].shell)
+        self.assertEqual(p.rows[0].else_cmd, "bad")
+
+    def test_layout_roundtrip(self):
+        src = "# head\nD = 'x y'\ndefault do = copy\n\n# first\na/* move => $D/a   # why\n'b b/*' exclude=*x =>\n# mid\n\nc/* delete\n"
+        ctl, rows = cio.split_layout(src)
+        text, where = cio.compose(ctl, rows)
+        self.assertEqual(cio.parse(text).errors, [])
+        a, b = cio.parse(src), cio.parse(text)
+        self.assertEqual([(r.source, r.dest) for r in a.rows], [(r.source, r.dest) for r in b.rows])
+        ctl2, rows2 = cio.split_layout(text)
+        self.assertEqual(cio.compose(ctl2, rows2)[0], text)             # stable
+        self.assertIn("# mid", text)
+
+    def test_quote_path(self):
+        self.assertEqual(cio.quote_path("C:\\x\\y"), "C:\\x\\y")
+        for p in ("C:\\x y\\z", "50%", "$x", "a=b", "it's", "a;b"):
+            q = cio.quote_path(p)
+            row = cio.parse(f"{q} delete\n").rows[0]
+            self.assertEqual(row.source, p, q)
+
+
+class Operations(Base):
+    def test_copy_structure_hidden_skip_exclude(self):
+        self.mk("src/a.txt"); self.mk("src/sub/b.log"); self.mk("src/sub/c.tmp"); self.mk("src/.hid"); self.mk("src/d d/e.pdf")
+        _, r, _ = self.run_text("skip *.tmp\nT:/src/* copy => T:/o\nT:/src/* copy hidden=no exclude=*.log => T:/o2")
+        self.assertEqual(r.total("failed"), 0)
+        for f in ("o/a.txt", "o/sub/b.log", "o/.hid", "o/d d/e.pdf", "o2/a.txt", "o2/d d/e.pdf"):
+            self.assertTrue(self.ex(f), f)
+        for f in ("o/sub/c.tmp", "o2/.hid", "o2/sub/b.log"):
+            self.assertFalse(self.ex(f), f)
+
+    def test_flat_depth_recursive_glob(self):
+        self.mk("s/a/1.txt"); self.mk("s/a/b/2.txt"); self.mk("s/a/b/c/3.txt")
+        self.run_text("T:/s/**/*.txt copy flat => T:/f")
+        self.assertEqual(sorted(os.listdir(os.path.join(self.T, "f"))), ["1.txt", "2.txt", "3.txt"])
+        self.run_text("T:/s/** depth=2 copy => T:/d")
+        self.assertTrue(self.ex("d/a/1.txt")); self.assertFalse(self.ex("d/a/b/2.txt"))
+
+    def test_conflict_modes(self):
+        self.mk("s/a", "new"); self.mk("d/a", "old")
+        self.run_text("T:/s/* copy => T:/d"); self.assertEqual(self.rd("d/a"), "old")
+        self.run_text("T:/s/* copy conflict=rename => T:/d"); self.assertEqual(self.rd("d/a (1)"), "new")
+        self.run_text("T:/s/* copy conflict=overwrite => T:/d"); self.assertEqual(self.rd("d/a"), "new")
+        self.mk("d/a", "old"); os.utime(os.path.join(self.T, "d/a"), (1e9, 1e9))
+        self.run_text("T:/s/* copy conflict=newer => T:/d"); self.assertEqual(self.rd("d/a"), "new")
+
+    def test_ask_needs_an_answer(self):
+        self.mk("s/a"); self.mk("d/a")
+        plan = cio.make_plan(cio.load("T:/s/* copy conflict=ask => T:/d".replace("T:", self.T)))
+        self.assertTrue(plan.errors)
+        plan = cio.make_plan(cio.load("T:/s/* copy conflict=ask => T:/d".replace("T:", self.T)), interactive=True)
+        seen = []
+        res = cio.run(plan, cio.RunOptions(ask=lambda s, d: seen.append(d) or "rename"))
+        self.assertEqual((len(seen), res.total("ok")), (1, 1)); self.assertTrue(self.ex("d/a (1)"))
+        res = cio.run(plan, cio.RunOptions(ask=lambda s, d: "cancel"))
+        self.assertTrue(res.cancelled or res.total("failed"))
+
+    def test_move_verify_cleans_source(self):
+        self.mk("m/x/1", "1"); self.mk("m/x/y/2", "2")
+        _, r, _ = self.run_text("T:/m/* move verify => T:/md")
+        self.assertEqual((self.rd("md/x/y/2"), self.ex("m/x/y"), self.ex("m/x")), ("2", False, False))
+
+    def test_copy_failure_keeps_no_partial_file(self):
+        self.mk("s/a")
+        orig = cio.shutil.copyfile
+        def boom(a, b, **k):
+            with open(b, "w") as f:
+                f.write("part")
+            raise OSError("disk full")
+        cio.shutil.copyfile = boom
+        try:
+            _, r, _ = self.run_text("T:/s/* copy => T:/d")
+        finally:
+            cio.shutil.copyfile = orig
+        self.assertEqual(r.total("failed"), 1); self.assertEqual(os.listdir(os.path.join(self.T, "d")), [])
+
+    def test_delete_rename_links(self):
+        self.mk("r/foo.log"); self.mk("r/keep.txt")
+        self.run_text("T:/r/*.log rename pattern='\\.log$' replacement='.txt' conflict=rename")
+        self.assertTrue(self.ex("r/foo.txt")); self.assertFalse(self.ex("r/foo.log"))
+        self.run_text("T:/r/*.txt delete"); self.assertFalse(self.ex("r/keep.txt"))
+        self.mk("l/a", "data")
+        self.run_text("T:/l/* hardlink => T:/h"); self.assertEqual(os.stat(os.path.join(self.T, "l/a")).st_nlink, 2)
+        self.run_text("T:/l/* symlink => T:/s"); self.assertTrue(os.path.islink(os.path.join(self.T, "s/a")))
+
+    def test_verify_levels(self):
+        self.mk("v/a", "1"); self.mk("v/b", "22"); self.mk("vd/a", "1"); self.mk("vd/b", "33")
+        _, r, ev = self.run_text("T:/v/* verify => T:/vd")
+        self.assertEqual((r.total("ok"), r.total("failed")), (2, 0))
+        _, r, _ = self.run_text("T:/v/* verify sha256 => T:/vd")
+        self.assertEqual(r.total("failed"), 1)
+        os.remove(os.path.join(self.T, "vd/a"))
+        _, r, _ = self.run_text("T:/v/* verify => T:/vd")
+        self.assertEqual(r.total("failed"), 1)
+
+    def test_hash_output_is_sha256sum_compatible(self):
+        self.mk("h/a.txt", "abc"); self.mk("h/s/b.txt", "def")
+        self.run_text("T:/h/* hash output=T:/h.sums")
+        self.assertEqual(self.rd("h.sums").splitlines()[0],
+                         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  a.txt")
+        import shutil as sh
+        if sh.which("sha256sum"):
+            r = subprocess.run(["sha256sum", "-c", "../h.sums"], cwd=os.path.join(self.T, "h"), capture_output=True)
+            self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_sync_and_mirror(self):
+        self.mk("sy/a", "1"); self.mk("sy/b", "2"); self.mk("sd/a", "00"); self.mk("sd/extra", "e")
+        plan = cio.make_plan(cio.load("T:/sy/* sync mirror => T:/sd".replace("T:", self.T)))
+        self.assertEqual(plan.rows[0].destructive.get("mirror delete"), 1)
+        self.assertTrue(self.ex("sd/extra"))                           # planning changed nothing
+        cio.run(plan)
+        self.assertEqual((self.rd("sd/a"), self.ex("sd/b"), self.ex("sd/extra")), ("1", True, False))
+
+    def test_mirror_is_skipped_after_failures(self):
+        self.mk("sy/a", "1"); self.mk("sd/extra", "e")
+        orig = cio.shutil.copyfile
+        cio.shutil.copyfile = lambda *a, **k: (_ for _ in ()).throw(OSError("nope"))
+        try:
+            _, r, _ = self.run_text("T:/sy/* sync mirror => T:/sd")
+        finally:
+            cio.shutil.copyfile = orig
+        self.assertTrue(self.ex("sd/extra")); self.assertEqual(r.total("failed"), 1)
+
+    def test_dry_run_changes_nothing(self):
+        self.mk("dr/a")
+        self.run_text("T:/dr/* move => T:/o\nT:/dr/* delete", dry=True)
+        self.assertTrue(self.ex("dr/a")); self.assertFalse(self.ex("o"))
+
+    def test_zero_matches_warn_or_error(self):
+        plan = cio.make_plan(cio.load("T:/none/* delete".replace("T:", self.T)))
+        self.assertTrue(plan.warnings and not plan.errors)
+        plan = cio.make_plan(cio.load("T:/none/* required delete".replace("T:", self.T)))
+        self.assertTrue(plan.errors)
+
+    def test_dest_is_a_file(self):
+        self.mk("s/a"); self.mk("blocker")
+        plan = cio.make_plan(cio.load("T:/s/* copy => T:/blocker".replace("T:", self.T)))
+        self.assertTrue(plan.errors)
+        plan = cio.make_plan(cio.load("T:/s/* copy => T:/nope exists".replace("T:", self.T)))
+        self.assertTrue(plan.errors)
+
+
+class Chains(Base):
+    def test_first_failure_stops_try_continues(self):
+        self.mk("c/a", "1")
+        _, r, _ = self.run_text("T:/c/* verify ; copy => T:/cd")
+        self.assertEqual((r.total("failed"), self.ex("cd/a")), (1, False))
+        _, r, _ = self.run_text("T:/c/* try verify ; copy => T:/cd")
+        self.assertEqual((r.total("warn"), r.total("failed"), self.ex("cd/a")), (1, 0, True))
+
+    @unittest.skipIf(os.name == "nt", "uses touch/true")
+    def test_run_and_else(self):
+        self.mk("c/a", "1")
+        _, r, _ = self.run_text("T:/c/* copy ; run 'touch T:/ran.flag' => T:/cd")
+        self.assertTrue(self.ex("ran.flag"))
+        _, r, _ = self.run_text("T:/c/* verify else run 'touch T:/else.flag' => T:/missing")
+        self.assertEqual(r.total("failed"), 1); self.assertTrue(self.ex("else.flag"))
+        _, r, _ = self.run_text("T:/c/* copy ; run 'false' => T:/cd2")
+        self.assertEqual(r.total("failed"), 1)
+
+    @unittest.skipIf(os.name == "nt", "uses printenv")
+    def test_names_reach_commands_through_the_environment(self):
+        self.mk("e/a b;c.txt", "1")
+        proj = cio.load(f"{self.T}/e/* copy ; run shell 'printf %s \"$CIO_RELATIVE\" > {self.T}/rel.txt' => {self.T}/ed")
+        cio.run(cio.make_plan(proj))
+        self.assertEqual(self.rd("rel.txt"), "a b;c.txt")
+
+    def test_on_error_stop_and_cancel(self):
+        self.mk("oe/a"); self.mk("oe/b")
+        _, r, _ = self.run_text("T:/oe/* verify on-error=stop => T:/none")
+        self.assertTrue(r.stopped); self.assertEqual((r.exit_code(), r.total("failed")), (3, 1))
+        for i in range(50):
+            self.mk(f"cn/f{i}", "z" * 1000)
+        plan = cio.make_plan(cio.load("T:/cn/* copy => T:/cnd".replace("T:", self.T)))
+        c, n = threading.Event(), [0]
+        def on(e):
+            if e["type"] == "file":
+                n[0] += 1
+                if n[0] == 5: c.set()
+        res = cio.run(plan, cio.RunOptions(), on, c)
+        self.assertTrue(res.cancelled); self.assertLess(res.total("ok"), 50); self.assertEqual(res.exit_code(), 3)
+
+    def test_resume(self):
+        self.mk("rs/a", "1"); self.mk("rs/b", "2")
+        proj = cio.load("T:/rs/* copy => T:/rsd".replace("T:", self.T)); proj.path = os.path.join(self.T, "rs.cio")
+        cio.run(cio.make_plan(proj))
+        os.remove(os.path.join(self.T, "rsd/a"))
+        res = cio.run(cio.make_plan(proj), cio.RunOptions(resume=True))
+        self.assertEqual((res.total("skipped"), res.total("ok")), (2, 0)); self.assertFalse(self.ex("rsd/a"))
+        self.mk("rs/a", "changed!")                                     # changed source: runs again
+        res = cio.run(cio.make_plan(proj), cio.RunOptions(resume=True))
+        self.assertEqual(res.total("ok"), 1); self.assertEqual(self.rd("rsd/a"), "changed!")
+
+
+class Ordering(Base):
+    def test_dependencies_follow_read_write_overlap(self):
+        self.mk("s/a")
+        plan = cio.make_plan(cio.load("""T:/s/* copy => T:/d
+T:/d/* move => T:/e
+T:/other/* copy => T:/z
+T:/s/* copy => T:/y""".replace("T:", self.T)))
+        d = [(r.row.index, r.deps, r.batch) for r in plan.rows]
+        self.assertEqual(d[1][1], [1]); self.assertEqual(d[2][1], []); self.assertEqual(d[3][1], [])
+        self.assertEqual(d[1][2], 2)                                    # read/read (rows 1 and 4) never wait
+
+    def test_prefix_is_not_overlap(self):
+        self.assertFalse(cio._overlap("/b/Back", "/b/Backup2"))
+        self.assertTrue(cio._overlap("/b/Back", "/b/Back/x"))
+
+    def test_serial_barrier_and_workers(self):
+        self.mk("s/a")
+        plan = cio.make_plan(cio.load("T:/s/* copy => T:/d1\nT:/q/* serial copy => T:/d2\nT:/s/* copy => T:/d3".replace("T:", self.T)))
+        self.assertEqual(plan.rows[1].deps, [1]); self.assertEqual(plan.rows[2].deps, [2])   # row 3 follows row 2, which follows row 1
+        self.assertEqual(plan.rows[2].batch, 3)
+
+    def test_copy_then_delete_waits(self):
+        self.mk("s/a", "1")
+        _, r, _ = self.run_text("T:/s/* copy => T:/d\nT:/s/* delete")
+        self.assertEqual((self.rd("d/a"), self.ex("s/a")), ("1", False))
+
+
+class Elevation(Base):
+    """We may already be root, so a permission failure is simulated and the helper is called directly."""
+
+    def setUp(self):
+        super().setUp()
+        self.orig = (cio.Engine.do_op, cio._launch_elevated, cio._is_admin)
+        helper = {"on": False}
+        orig = cio.Engine.do_op
+        def fake(s, st, rc, src, rel, is_dir):
+            if not helper["on"] and st.name == "copy" and rel == "a":
+                raise PermissionError(13, "Permission denied")
+            return orig(s, st, rc, src, rel, is_dir)
+        def launch(i, o):
+            helper["on"] = True
+            try: cio.elevated_apply(i, o)
+            finally: helper["on"] = False
+        cio.Engine.do_op, cio._launch_elevated, cio._is_admin = fake, launch, (lambda: False)
+        self.addCleanup(lambda: setattr(cio.Engine, "do_op", self.orig[0]))
+        self.addCleanup(lambda: (setattr(cio, "_launch_elevated", self.orig[1]), setattr(cio, "_is_admin", self.orig[2])))
+        self.mk("e/a", "1"); self.mk("e/b", "2")
+
+    def test_fail_by_default(self):
+        _, r, _ = self.run_text("T:/e/* copy => T:/o")
+        self.assertEqual((r.total("failed"), r.total("ok"), self.ex("o/a")), (1, 1, False))
+
+    def test_auto_default_and_row_option_retry_elevated(self):
+        _, r, _ = self.run_text("default elevate = auto\nT:/e/* copy => T:/o1")
+        self.assertEqual((r.total("failed"), r.total("ok"), self.ex("o1/a")), (0, 2, True))
+        _, r, _ = self.run_text("T:/e/* copy elevate=auto => T:/o2")
+        self.assertEqual((r.total("ok"), self.ex("o2/a")), (2, True))
+
+    @unittest.skipIf(os.name == "nt", "uses true")
+    def test_later_steps_run_after_elevated_part(self):
+        _, r, _ = self.run_text("default elevate = auto\nT:/e/* copy ; run 'touch T:/after.flag' => T:/o3")
+        self.assertEqual((r.total("ok"), self.ex("o3/a"), self.ex("after.flag")), (2, True, True))
+
+    def test_declined_elevation_fails_the_files(self):
+        def decline(i, o): raise cio.CioError("declined")
+        cio._launch_elevated = decline
+        _, r, _ = self.run_text("default elevate = auto\nT:/e/* copy => T:/o4")
+        self.assertEqual((r.total("failed"), r.total("ok")), (1, 1))
+
+
+class Cli(Base):
+    def cli(self, *a):
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "cio.py"), *a], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        return r.returncode, r.stdout + r.stderr
+
+    def test_commands_and_exit_codes(self):
+        self.mk("cli/a.txt", "1")
+        P = os.path.join(self.T, "p.cio")
+        with open(P, "w") as f:
+            f.write(f"{self.T}/cli/* copy => {self.T}/clid\n{self.T}/cli/* delete\n")
+        self.assertEqual(self.cli("check", P)[0], 0)
+        rc, out = self.cli("plan", P); self.assertEqual(rc, 0); self.assertIn("destructive actions: 1", out)
+        rc, out = self.cli("run", P); self.assertEqual(rc, 2); self.assertIn("--yes", out)       # no terminal: needs --yes
+        self.assertTrue(self.ex("cli/a.txt"))
+        rc, out = self.cli("run", P, "--yes", "-q"); self.assertEqual(rc, 0)
+        self.assertEqual((self.ex("clid/a.txt"), self.ex("cli/a.txt")), (True, False))
+        with open(P, "w") as f: f.write("x bogus => y\n")
+        rc, out = self.cli("check", P); self.assertEqual(rc, 2); self.assertIn("line 1", out)
+
+    def test_failed_files_exit_1_and_json(self):
+        self.mk("s/a")
+        P = os.path.join(self.T, "p.cio")
+        with open(P, "w") as f: f.write(f"{self.T}/s/* verify => {self.T}/none\n")
+        rc, out = self.cli("run", P, "--json")
+        self.assertEqual(rc, 1)
+        evs = [json.loads(l) for l in out.splitlines() if l.startswith("{")]
+        self.assertTrue(any(e["type"] == "file" and e["status"] == "failed" for e in evs))
+
+    def test_init_set_row_dry_run(self):
+        P = os.path.join(self.T, "n.cio")
+        self.assertEqual(self.cli("init", P)[0], 0); self.assertEqual(self.cli("check", P)[0], 0)
+        self.assertEqual(self.cli("init", P)[0], 2)                      # never overwrites
+        self.mk("s/a")
+        Q = os.path.join(self.T, "q.cio")
+        with open(Q, "w") as f: f.write(f"{self.T}/s/* copy => $O/one\n{self.T}/s/* copy => $O/two\n")
+        rc, out = self.cli("run", Q, "--set", f"O={self.T}/out", "--row", "2", "-q")
+        self.assertEqual((rc, self.ex("out/two/a"), self.ex("out/one/a")), (0, True, False))
+        self.cli("run", Q, "--set", f"O={self.T}/out2", "--dry-run", "-q"); self.assertFalse(self.ex("out2"))
+        self.assertEqual(self.cli("ops")[0], 0)
+
+
+# ------------------------------------------------------------------------------------------------ GUI
+def _gui_module():
+    try:
+        import tkinter as tk
+        r = tk.Tk(); r.destroy()
+    except Exception:
+        return None
+    ld = importlib.machinery.SourceFileLoader("cio_gui", os.path.join(ROOT, "cio.pyw"))
+    spec = importlib.util.spec_from_loader("cio_gui", ld)
+    mod = importlib.util.module_from_spec(spec)
+    ld.exec_module(mod)
+    return mod
+
+
+G = _gui_module()
+
+
+@unittest.skipIf(G is None, "no tkinter / display")
+class Gui(Base):
+    def setUp(self):
+        super().setUp()
+        self.app = G.CioApp()
+        self.addCleanup(self.app.withdraw)         # destroy() leaves pending timers that print Tcl errors in a test run
+        self.app.update()
+        G.messagebox.askyesno = lambda *a, **k: True
+        G.messagebox.showerror = lambda *a, **k: None
+
+    def pump(self, n=20):
+        for _ in range(n):
+            self.app.update(); time.sleep(0.02)
+
+    def lines(self, w):
+        return w.get("1.0", "end-1c").split("\n")
+
+    def aligned(self):
+        a = self.app
+        return len(self.lines(a.src)) == len(self.lines(a.dst)) == len(self.lines(a.gut))
+
+    def wait_idle(self, n=200):
+        for _ in range(n):
+            self.pump(1)
+            if not self.app._running:
+                self.pump(8)                                   # the console and gutter refresh on timers
+                return
+        self.fail("still running")
+
+    def test_rows_stay_locked(self):
+        a = self.app
+        a._set_content([], [("", "")])
+        a.src.focus_force(); a.update()
+        a.src.insert("1.0", "one"); a.dst.insert("1.0", "d1")
+        a.src.mark_set("insert", "end-1c"); a.src.event_generate("<Return>"); a.src.insert("insert", "two"); self.pump(3)
+        self.assertEqual((self.lines(a.src), self.lines(a.dst)), (["one", "two"], ["d1", ""]))
+        a.src.mark_set("insert", "2.0"); a.src.event_generate("<Return>"); self.pump(3)        # at column 0: the pair moves down
+        self.assertEqual((self.lines(a.src), self.lines(a.dst)), (["one", "", "two"], ["d1", "", ""]))
+        a.dst.insert("3.0", "x"); a.src.mark_set("insert", "3.0")
+        a.src.event_generate("<BackSpace>"); self.pump(3)                                       # would merge rows: vetoed
+        self.assertEqual(len(self.lines(a.src)), 3)
+        a.dst.delete("3.0", "3.end"); a.src.mark_set("insert", "2.0")
+        a.src.event_generate("<BackSpace>"); self.pump(3)                                       # empty row: removed from both
+        self.assertEqual((self.lines(a.src), self.lines(a.dst)), (["one", "two"], ["d1", ""]))
+        self.assertTrue(self.aligned())
+
+    def test_multiline_paste_makes_rows(self):
+        a = self.app
+        a._set_content([], [("", "keep")])
+        a.src.insert("1.0", "p1\np2\np3"); self.pump(3)
+        self.assertEqual((self.lines(a.src), self.lines(a.dst)), (["p1", "p2", "p3"], ["keep", "", ""]))
+        a.dst.insert("3.0", "z")
+        a.src.tag_add("sel", "1.0", "3.end"); a.src.delete("sel.first", "sel.last")           # spans rows, dst has text: refused
+        self.assertEqual(len(self.lines(a.src)), 3)
+        a.dst.delete("3.0", "3.end")
+        a.src.delete("sel.first", "sel.last")                                                  # nothing to lose: allowed
+        self.assertEqual((self.lines(a.src), self.lines(a.dst)), ([""], ["keep"]))
+
+    def test_undo_redo_and_delete_rows(self):
+        a = self.app
+        a._set_content([], [("a", "x"), ("b", "y"), ("c", "z")])
+        a.src.mark_set("insert", "2.0"); a.src.focus_force(); a.update()
+        a.delete_rows(); self.pump(3)
+        self.assertEqual((self.lines(a.src), self.lines(a.dst)), (["a", "c"], ["x", "z"]))
+        a._do_undo(False); self.pump(3)
+        self.assertEqual(self.lines(a.src), ["a", "b", "c"])
+        a._do_undo(True); self.pump(3)
+        self.assertEqual(self.lines(a.src), ["a", "c"])
+
+    def test_helpers(self):
+        a = self.app
+        a._set_content([], [("", "")])
+        a._append_rows(["'C:\\x y\\z'", "D:\\q"]); self.pump(3)
+        self.assertEqual(self.lines(a.src), ["'C:\\x y\\z'", "D:\\q"]); self.assertTrue(self.aligned())
+        a.src.mark_set("insert", "2.0"); a.src.focus_force(); a.update()
+        a.insert_op("move preserve verify")
+        self.assertEqual(self.lines(a.src)[1], "D:\\q move preserve verify")
+        a._set_content(["V = 1", "W = $V/x"], [("", "")]); self.pump(3)
+        self.assertEqual(a._varnames, ["V", "W"])
+
+    def test_check_plan_run_and_marks(self):
+        a = self.app
+        self.mk("s/a.txt", "aa"); self.mk("s/b.log", "bb")
+        a._set_content([f"D = {self.T}", "default do = copy preserve"], [("$D/s/*.txt", "$D/out"), ("$D/s/*.log delete", ""), ("", "")])
+        a.check(); self.pump(3)
+        self.assertIn("no problems", a.console.get())
+        a.plan_only(); self.wait_idle()
+        self.assertIn("destructive actions: 1", a.console.get()); self.assertFalse(self.ex("out"))
+        a.run_clicked(); self.wait_idle()
+        self.assertEqual((self.ex("out/a.txt"), self.ex("s/b.log")), (True, False))
+        self.pump(10)
+        self.assertEqual(self.lines(a.gut)[0].split()[-1], "✓")
+        a.src.insert("1.0", "bogus "); a.check(); self.pump(3)
+        self.assertTrue(a.src.tag_ranges("bad")); self.assertIn("unknown word", a.console.get())
+
+    def test_dry_run_and_stop(self):
+        a = self.app
+        for i in range(40):
+            self.mk(f"s/f{i}", "x" * 100)
+        a._set_content([f"D = {self.T}"], [("$D/s/*", "$D/o")])
+        a.dry.set(True); a.run_clicked(); self.wait_idle()
+        self.assertFalse(self.ex("o"))
+        a.dry.set(False)
+        a.run_clicked()
+        for _ in range(100):
+            self.pump(1)
+            if a._cancel is not None and a._running:
+                a.stop(); break
+        self.wait_idle()
+
+    def test_ask_dialog_answers_worker(self):
+        a = self.app
+        self.mk("s/a", "new"); self.mk("d/a", "old")
+        a._set_content([f"D = {self.T}"], [("$D/s/* copy conflict=ask", "$D/d")])
+        def fake(src, dest, box, done):
+            box["ans"] = "rename"; done.set()
+        a._ask_dialog = fake
+        a.run_clicked(); self.wait_idle()
+        self.assertEqual(self.rd("d/a (1)"), "new")
+
+    def test_save_open_roundtrip_and_title(self):
+        a = self.app
+        a._set_content(["V = 1"], [("x/* copy", "$V/o"), ("# note", ""), ("y/* delete", "")])
+        a.path = os.path.join(self.T, "p.cio")
+        self.assertTrue(a.save()); self.assertFalse(a._dirty())
+        b = G.CioApp(a.path); self.addCleanup(b.withdraw); b.update()
+        self.assertEqual(b.compose()[0], a.compose()[0])
+        a.src.insert("1.0", "z"); self.assertTrue(a._dirty())
+
+    def test_fallback_theme_builds(self):
+        saved = G.gui_theme
+        G.gui_theme = None
+        try:
+            app = G.CioApp(); app.update(); app.withdraw()
+        finally:
+            G.gui_theme = saved
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

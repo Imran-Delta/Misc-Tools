@@ -23,6 +23,7 @@ use std::time::Duration;
 const SEND_RETRIES: usize = 500; // ENOBUFS / EAGAIN: 500 x 1 ms (spec 4.1)
 const OPEN_FILES: usize = 64; // source files kept open by the reader (bounded handle set)
 const JOIN_WAIT: f64 = 5.0; // in-flight batches get this long to leave before DEATH / exit
+const PING_PATIENCE: f64 = 15.0; // all pieces ACKed: keep waiting for DONE this long after the receiver's last PING
 
 #[cfg(unix)]
 const E_NOBUFS: i32 = libc::ENOBUFS;
@@ -68,12 +69,76 @@ impl AtomF {
 #[derive(Default)]
 struct Pacer {
     next_t: f64,
+    adapt: Option<Adapt>,
 }
 impl Pacer {
     /// Seconds to wait before this batch may leave (<= 0: none).
     fn lag(&mut self, now: f64, n: usize, slot: usize, rate: u64) -> f64 {
         self.next_t = self.next_t.max(now) + (n * (slot + 28)) as f64 / rate as f64;
         self.next_t - now
+    }
+}
+
+/// Sender-side adaptive rate (`--adapt on`, the default; `--rate` becomes the ceiling). The receiver never says "slow
+/// down", but every lost datagram comes back as a resend request, so `requested blocks / blocks sent` is the loss
+/// signal. Once a second: last-2 s ratio over 3x the tolerance -> cut 30% and hold 5 s; 10 s ratio within tolerance ->
+/// grow 10%. Requests trail the send by seconds (the receiver waits out its reorder window first), hence the hold
+/// and the slow growth: a fast ramp would overshoot the link several times before the first request arrives.
+const ADAPT_START: f64 = 4.0 * 1048576.0;
+const ADAPT_MIN: f64 = 262144.0;
+const ADAPT_MAX: f64 = 17179869184.0;
+const ADAPT_GROW: f64 = 1.10;
+const ADAPT_CUT: f64 = 0.70;
+const ADAPT_HOLD: f64 = 5.0;
+const ADAPT_SAMPLE: u64 = 500; // fewer blocks than this in a window: no verdict
+
+struct Adapt {
+    tol: f64,
+    cap: f64,
+    rate: f64,
+    next_tick: f64,
+    hold_until: f64,
+    ring: std::collections::VecDeque<(u64, u64)>, // (blocks sent, blocks requested), cumulative, one per second
+}
+impl Adapt {
+    fn new(cap: u64, tol: f64) -> Adapt {
+        let cap = if cap > 0 { cap as f64 } else { ADAPT_MAX };
+        Adapt { tol, cap, rate: ADAPT_START.min(cap), next_tick: 0.0, hold_until: 0.0, ring: Default::default() }
+    }
+    /// Current rate in bytes/s; samples the counters once a second.
+    fn rate(&mut self, now: f64, sent: u64, req: u64) -> u64 {
+        if self.ring.is_empty() {
+            self.ring.push_back((sent, req));
+            self.next_tick = now + 1.0;
+        } else if now >= self.next_tick {
+            self.next_tick = now + 1.0;
+            self.ring.push_back((sent, req));
+            while self.ring.len() > 11 {
+                self.ring.pop_front();
+            }
+            self.step(now);
+        }
+        self.rate as u64
+    }
+    fn step(&mut self, now: f64) {
+        if now < self.hold_until {
+            return;
+        }
+        let n = self.ring.len();
+        let (s1, r1) = self.ring[n - 1];
+        let frac = |(s0, r0): (u64, u64)| (s1 - s0 >= ADAPT_SAMPLE).then(|| (r1 - r0) as f64 / (s1 - s0) as f64);
+        let (win, fast) = (frac(self.ring[0]), frac(self.ring[n.saturating_sub(3)]));
+        let old = self.rate;
+        if fast.map_or(false, |f| f > 3.0 * self.tol) {
+            self.rate = (self.rate * ADAPT_CUT).max(ADAPT_MIN);
+            self.hold_until = now + ADAPT_HOLD;
+        } else if win.map_or(true, |w| w <= self.tol) {
+            self.rate = (self.rate * ADAPT_GROW).min(self.cap);
+        }
+        if (self.rate - old).abs() > 1.0 {
+            crate::dbg_line!("adapt: {:.2} -> {:.2} MiB/s (10 s window {}, last 2 s {})", old / 1048576.0, self.rate / 1048576.0,
+                win.map_or("n/a".into(), |w| format!("{:.1}%", w * 100.0)), fast.map_or("n/a".into(), |w| format!("{:.1}%", w * 100.0)));
+        }
     }
 }
 
@@ -456,6 +521,8 @@ impl JobQueue {
 #[derive(Default)]
 struct Stats {
     blocks_sent: AtomicU64,
+    req_blocks: AtomicU64,
+    rate_now: AtomicU64,
     gso_batches: AtomicU64,
     resent: AtomicU64,
     nacks: AtomicU64,
@@ -485,6 +552,8 @@ struct Cfg {
     batch_req: usize,
     gso_limit: u64,
     rate: u64,
+    adapt: bool,
+    loss_tol: f64,
     timer: f64,
     done_grace: f64,
     max_retries: u32,
@@ -522,6 +591,7 @@ struct Shared {
     rs: Mutex<(BinaryHeap<Reverse<u32>>, HashSet<u32>)>,
     ctl: Mutex<Ctl>,
     last_rx: AtomF,
+    last_ping_rx: AtomF, // last PING from the receiver (it pings while it verifies before DONE)
     timer_on: AtomicBool,
     timer_t0: AtomF,
     got_reply: AtomicBool,
@@ -585,6 +655,7 @@ impl Shared {
             rs: Mutex::new((BinaryHeap::new(), HashSet::new())),
             ctl: Mutex::new(Ctl { last_mf_served: f64::NEG_INFINITY, ..Ctl::default() }),
             last_rx: AtomF::new(0.0),
+            last_ping_rx: AtomF::new(0.0),
             timer_on: AtomicBool::new(false),
             timer_t0: AtomF::new(0.0),
             got_reply: AtomicBool::new(false),
@@ -690,6 +761,7 @@ impl Shared {
         {
             let mut g = lock(&self.rs);
             if g.1.insert(bid) {
+                self.st.req_blocks.fetch_add(1, Relaxed);
                 g.0.push(Reverse(bid));
                 crate::xtrace!("resend block {bid}: queued");
             }
@@ -791,7 +863,10 @@ impl Shared {
                 self.wake_set();
             }
             OP_FORBIDDEN => self.set_fatal("receiver refused further data (FORBIDDEN)", 1, false),
-            OP_PING if payload.len() == 4 => self.tx.ctrl(OP_PONG, payload),
+            OP_PING if payload.len() == 4 => {
+                self.last_ping_rx.set(now());
+                self.tx.ctrl(OP_PONG, payload)
+            }
             _ => {}
         }
         true
@@ -949,9 +1024,17 @@ impl Shared {
             lock(&self.pool).push(buf);
             return;
         }
-        if self.cfg.rate > 0 {
+        let rate = match pacer.adapt.as_mut() {
+            Some(ad) => {
+                let r = ad.rate(now(), self.st.blocks_sent.load(Relaxed), self.st.req_blocks.load(Relaxed));
+                self.st.rate_now.store(r, Relaxed);
+                r
+            }
+            None => self.cfg.rate,
+        };
+        if rate > 0 {
             let t = now();
-            let lag = pacer.lag(t, n, self.slot, self.cfg.rate);
+            let lag = pacer.lag(t, n, self.slot, rate);
             if lag > 0.0 {
                 let end = t + lag;
                 while now() < end {
@@ -1088,6 +1171,7 @@ impl Shared {
                 "progress",
                 json!({
                     "blocks_sent": self.st.blocks_sent.load(Relaxed), "total_blocks": self.total, "acked": acked,
+                    "want": self.want(),
                     "resent": self.st.resent.load(Relaxed), "workers": self.busy.load(Relaxed),
                 }),
             );
@@ -1193,6 +1277,18 @@ fn setup(a: &Args) -> Result<Shared, (String, i32)> {
         batch_req: a.int("--batch-size", 64).map_err(us)?.max(0) as usize,
         gso_limit: a.size("--gso-limit", 32 << 20).map_err(us)?,
         rate: a.size("--rate", 0).map_err(us)?,
+        adapt: match a.get("--adapt").unwrap_or("on") {
+            "on" => true,
+            "off" => false,
+            v => return Err((format!("--adapt: expected on or off, got {v:?}"), EXIT_USAGE)),
+        },
+        loss_tol: {
+            let t: f64 = a.get("--loss-tolerance").map_or(Ok(3.0), |v| v.trim().trim_end_matches('%').parse().map_err(|_| format!("--loss-tolerance: not a number: {v:?}"))).map_err(us)?;
+            if !(0.0..100.0).contains(&t) {
+                return Err(("--loss-tolerance: expected 0 to 100 (percent)".into(), EXIT_USAGE));
+            }
+            t / 100.0
+        },
         timer: a.secs("--timer", 30.0).map_err(us)?,
         done_grace: a.secs("--done-grace", 5.0).map_err(us)?,
         max_retries: max_retries as u32,
@@ -1251,7 +1347,7 @@ fn run_sender(sh: Arc<Shared>) -> i32 {
     );
 
     let rd = Reader::new(&sh.m, sh.paths.clone());
-    let pk = Packer { buf: sh.take_buf(), n: 0, has_first_end: false, hi_pending: -1, pacer: Pacer::default() };
+    let pk = Packer { buf: sh.take_buf(), n: 0, has_first_end: false, hi_pending: -1, pacer: Pacer { next_t: 0.0, adapt: cfg.adapt.then(|| Adapt::new(cfg.rate, cfg.loss_tol)) } };
     let mut mn = Main { rd, pk, hinted: false, last_prog: -1.0 };
 
     let workers: Vec<_> = (0..sh.n_workers)
@@ -1293,7 +1389,7 @@ fn run_sender(sh: Arc<Shared>) -> i32 {
             "blocks_sent": sh.st.blocks_sent.load(Relaxed), "gso_batches": sh.st.gso_batches.load(Relaxed),
             "resent": sh.st.resent.load(Relaxed), "nacks": sh.st.nacks.load(Relaxed),
             "mnck_blocks": sh.st.mnck_blocks.load(Relaxed), "send_err": sh.st.send_err.load(Relaxed),
-            "foreign": sh.st.foreign.load(Relaxed), "peak_workers": sh.peak.load(Relaxed), "wire_bytes": wire,
+            "foreign": sh.st.foreign.load(Relaxed), "rate_final_MBps": (sh.st.rate_now.load(Relaxed) as f64 / 1e5).round() / 10.0, "peak_workers": sh.peak.load(Relaxed), "wire_bytes": wire,
             "elapsed_s": (el * 1000.0).round() / 1000.0,
             "wire_MBps": if el > 0.0 { (wire as f64 / el / 1e5).round() / 10.0 } else { 0.0 },
             "done": sh.done(), "done_by_acks": sh.done_by_acks.load(Relaxed),
@@ -1368,12 +1464,17 @@ fn main_pass(sh: &Arc<Shared>, mn: &mut Main) -> Result<(), String> {
             let t = now();
             match all_acked_t {
                 None => all_acked_t = Some(t),
-                Some(t0) if t - t0 > sh.cfg.done_grace => {
-                    sh.done_by_acks.store(true, Relaxed);
-                    note("note: all pieces ACKed but DONE never arrived; treating transfer as complete");
-                    break;
+                Some(t0) => {
+                    // the receiver PINGs while it re-verifies the files before DONE: keep waiting while it does
+                    let lp = sh.last_ping_rx.get();
+                    let busy = lp > t0 - 1.0; // the first PING can land just before the loop notices the last ACK
+                    let (wait, r) = if busy { (sh.cfg.done_grace.max(PING_PATIENCE), lp) } else { (sh.cfg.done_grace, t0) };
+                    if t - r > wait {
+                        sh.done_by_acks.store(true, Relaxed);
+                        note("note: all pieces ACKed but DONE never arrived; treating transfer as complete");
+                        break;
+                    }
                 }
-                _ => {}
             }
         }
         sh.wake_wait(0.1);
@@ -1403,7 +1504,7 @@ mod tests {
         let paths = resolve_send_paths(&m.files, &root).unwrap();
         let cfg = Cfg {
             manifest_path: "m".into(), root: "r".into(), dest_str: dest.to_string(), dest, seg: 1200, batch_req: 64, gso_limit: 32 << 20,
-            rate: 0, timer: 30.0, done_grace: 5.0, max_retries, max_pieces, reroute: false, no_ack: false, start_wait: false,
+            rate: 0, adapt: false, loss_tol: 0.03, timer: 30.0, done_grace: 5.0, max_retries, max_pieces, reroute: false, no_ack: false, start_wait: false,
         };
         (Shared::build(cfg, m, raw, paths).map_err(|e| e.0).unwrap(), sink)
     }
@@ -1419,6 +1520,38 @@ mod tests {
             finish_slot(&mut a, &ph, 99, len);
             pack_slot(&mut b, &ph, 99, &data);
             assert_eq!(a, b, "len {len}");
+        }
+    }
+
+    #[test]
+    fn adapt_grows_then_cuts_and_holds() {
+        let mut a = Adapt::new(0, 0.03);
+        assert_eq!(a.rate(0.0, 0, 0), 4 << 20);
+        let (mut sent, mut req, mut r) = (0u64, 0u64, 0u64);
+        for t in 1..=5 {
+            sent += 4000;
+            r = a.rate(t as f64, sent, req);
+        }
+        assert!(r > (4 << 20) * 15 / 10, "clean seconds grow the rate: {r}");
+        sent += 4000;
+        req += 800; // 10% of the last 2 s requested again
+        let cut = a.rate(6.0, sent, req);
+        assert!(cut < r * 75 / 100, "heavy loss cuts: {r} -> {cut}");
+        for t in 7..=10 {
+            sent += 4000;
+            req += 800;
+            assert_eq!(a.rate(t as f64, sent, req), cut, "held for 5 s at t={t}");
+        }
+    }
+
+    #[test]
+    fn adapt_respects_cap_and_floor() {
+        let mut a = Adapt::new(1 << 20, 0.03);
+        assert_eq!(a.rate(0.0, 0, 0), 1 << 20);
+        let mut sent = 0;
+        for t in 1..=30 {
+            sent += 4000;
+            assert!(a.rate(t as f64, sent, 0) <= 1 << 20);
         }
     }
 

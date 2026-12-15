@@ -116,6 +116,62 @@ HOLE_LAG_BLOCKS = 16384   # reorder tolerance before a skipped piece is a "hole"
 STOP = threading.Event()  # set by SIGINT/SIGTERM
 SIGNUM = [0]
 DONE_LINGER = 5.0   # s a finished receiver waits for a re-asked DONE when idle is disabled (--exit-after idle:0)
+PING_PATIENCE = 15.0   # s a sender whose pieces are all ACKed keeps waiting for DONE while the receiver still PINGs (3 x its 5 s ping)
+def pct_arg(s: str) -> float:
+    try:
+        v = float(str(s).rstrip("%"))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {s!r}")
+    if not 0 <= v < 100:
+        raise argparse.ArgumentTypeError("expected 0 to 100 (percent)")
+    return v
+
+
+class Adapt:
+    """Sender-side adaptive rate (--adapt on, the default; --rate is the ceiling). The receiver never says "slow down",
+    but every lost datagram comes back as a resend request, so requested blocks / blocks sent is the loss signal.
+    Once a second: last-2 s ratio over 3x the tolerance -> cut 30% and hold 5 s; 10 s ratio within tolerance -> grow 10%.
+    Requests trail the send by seconds (the receiver waits out its reorder window first), hence the hold and the slow
+    growth: a fast ramp would overshoot the link several times before the first request arrives. Same rules as the
+    Rust engine."""
+    START, MIN, MAX = 4.0 * 1048576, 262144.0, 17179869184.0
+    GROW, CUT, HOLD, SAMPLE = 1.10, 0.70, 5.0, 500
+
+    def __init__(self, cap: int, tol: float):
+        self.tol = tol
+        self.cap = float(cap) if cap else self.MAX
+        self.rate = min(self.START, self.cap)
+        self.next_tick = self.hold_until = 0.0
+        self.ring = collections.deque(maxlen=11)       # (blocks sent, blocks requested), cumulative, one per second
+
+    def get(self, now: float, sent: int, req: int) -> float:
+        if not self.ring:
+            self.ring.append((sent, req))
+            self.next_tick = now + 1.0
+        elif now >= self.next_tick:
+            self.next_tick = now + 1.0
+            self.ring.append((sent, req))
+            self._step(now)
+        return self.rate
+
+    def _step(self, now: float):
+        if now < self.hold_until:
+            return
+        r = self.ring
+        s1, r1 = r[-1]
+
+        def frac(p):
+            return (r1 - p[1]) / (s1 - p[0]) if s1 - p[0] >= self.SAMPLE else None
+        win, fast = frac(r[0]), frac(r[max(0, len(r) - 3)])
+        old = self.rate
+        if fast is not None and fast > 3 * self.tol:
+            self.rate = max(self.rate * self.CUT, self.MIN)
+            self.hold_until = now + self.HOLD
+        elif win is None or win <= self.tol:
+            self.rate = min(self.rate * self.GROW, self.cap)
+        if abs(self.rate - old) > 1.0:
+            f = lambda x: "n/a" if x is None else f"{x * 100:.1f}%"
+            dlog("adapt", f"{old / 1048576:.2f} -> {self.rate / 1048576:.2f} MiB/s (10 s window {f(win)}, last 2 s {f(fast)})")
 
 
 def _nack_str(s: str) -> bytes:
@@ -958,6 +1014,7 @@ class SenderRun:
         self.max_workers = max(1, a.gso_limit // per_gso)
         self.sem = threading.BoundedSemaphore(self.max_workers)
         self.rate = a.rate or 0
+        self.adapt = Adapt(self.rate, a.loss_tolerance / 100.0) if a.adapt == "on" else None
         self._next_t = 0.0
 
         self.first_last_bid = self.plan.chunks_in_piece(0) - 1
@@ -992,6 +1049,7 @@ class SenderRun:
         self.alt_srcs = set()              # reroute: source IPs other than --dest seen
         self.all_acked_t = None
         self.done_by_acks = False
+        self.last_ping_rx = 0.0            # last PING from the receiver (it pings while verifying before DONE)
         self._warned_err = False
 
     @property
@@ -1072,6 +1130,7 @@ class SenderRun:
             return
         with self.rs_lock:
             if bid not in self.rs_set:
+                self.st["req_blocks"] += 1
                 self.rs_set.add(bid)
                 heapq.heappush(self.rs_heap, bid)
                 if XTRACE:
@@ -1146,6 +1205,7 @@ class SenderRun:
         elif op == OP_FORBIDDEN:
             self._set_fatal("receiver refused further data (FORBIDDEN)", 1)
         elif op == OP_PING and len(payload) == 4:
+            self.last_ping_rx = time.monotonic()
             self.tx.ctrl(OP_PONG, payload)
         return True
 
@@ -1252,9 +1312,10 @@ class SenderRun:
         if STOP.is_set() or self.fatal:
             self.sem.release()
             return
-        if self.rate:
-            now = time.monotonic()
-            self._next_t = max(self._next_t, now) + n * (self.slot + 28) / self.rate
+        now = time.monotonic()
+        rate = self.adapt.get(now, self.st["blocks_sent"], self.st["req_blocks"]) if self.adapt else self.rate
+        if rate:
+            self._next_t = max(self._next_t, now) + n * (self.slot + 28) / rate
             lag = self._next_t - now
             if lag > 0 and STOP.wait(lag):
                 self.sem.release()                  # interrupted while pacing
@@ -1306,11 +1367,12 @@ class SenderRun:
         if now - self.last_prog >= 1.0:
             self.last_prog = now
             sent = self.st["blocks_sent"]
-            pct = 100.0 * min(sent, self.total) / self.total if self.total else 100
-            self.out.tick(f"[{pct:5.1f}%] sent {sent:,}/{self.total:,} blocks  "
-                          f"acked {len(self.acked):,}  resent {self.st['resent']:,}"
+            want = self.want
+            pct = 100.0 * min(len(self.acked), want) / want if want else 100
+            self.out.tick(f"[{pct:5.1f}%] acked {len(self.acked):,}/{want:,} pieces  "
+                          f"sent {sent:,} blocks  resent {self.st['resent']:,}"
                           f"  workers {len(self.live)}")
-            self.out.event("progress", blocks_sent=sent, total_blocks=self.total,
+            self.out.event("progress", blocks_sent=sent, total_blocks=self.total, want=want,
                            acked=len(self.acked), resent=self.st["resent"])
 
     # -- run ------------------------------------------------------------
@@ -1368,11 +1430,18 @@ class SenderRun:
                         t = time.monotonic()
                         if self.all_acked_t is None:
                             self.all_acked_t = t
-                        elif t - self.all_acked_t > self.a.done_grace:
-                            self.done_by_acks = True
-                            out.log("note: all pieces ACKed but DONE never arrived; "
-                                    "treating transfer as complete")
-                            break
+                        else:
+                            # the receiver PINGs while it re-verifies the files before DONE: keep waiting while it does
+                            busy = self.last_ping_rx > self.all_acked_t - 1.0   # first PING can land just before the loop sees the last ACK
+                            if busy:
+                                wait, ref = max(self.a.done_grace, PING_PATIENCE), self.last_ping_rx
+                            else:
+                                wait, ref = self.a.done_grace, self.all_acked_t
+                            if t - ref > wait:
+                                self.done_by_acks = True
+                                out.log("note: all pieces ACKed but DONE never arrived; "
+                                        "treating transfer as complete")
+                                break
                     self.wake.wait(0.1)
                     self.wake.clear()
         except (IOError, ValueError) as e:
@@ -1394,6 +1463,7 @@ class SenderRun:
             "resent": self.st["resent"], "nacks": self.st["nacks"],
             "mnck_blocks": self.st["mnck_blocks"], "send_err": self.st["send_err"],
             "foreign": self.st["foreign"], "peak_workers": self.peak_live, "wire_bytes": wire,
+            "rate_final_MBps": round((self.adapt.rate if self.adapt else 0) / 1e6, 1),
             "elapsed_s": round(el, 3),
             "wire_MBps": round(wire / el / 1e6, 1) if el > 0 else 0,
             "done": self.done_evt.is_set(), "done_by_acks": self.done_by_acks,
@@ -3317,8 +3387,14 @@ def build_parser():
 
     g = grp("Sender: pacing and retries", "SENDER", "green", "sender")
     g.add_argument("--rate", type=size_arg, metavar="BYTES/S",
-                   help="Pace the wire rate (e.g. 50MB). There is no flow control: "
-                        "unpaced, a slow receiver drops most datagrams.")
+                   help="Wire-rate ceiling (e.g. 50MB). With --adapt on (default) the sender starts at 4 MiB/s and finds its "
+                        "own rate under this; with --adapt off it is a fixed pace, and unpaced if omitted. "
+                        "[!Unpaced, a slow receiver drops most datagrams.]")
+    g.add_argument("--adapt", choices=("on", "off"), default="on",
+                   help="Adaptive rate: raise 10 percent per second while resend requests stay within --loss-tolerance, cut 30 percent when "
+                        "they pass 3x it (default: on).")
+    g.add_argument("--loss-tolerance", type=pct_arg, default=3.0, metavar="PCT",
+                   help="Resend requests / blocks sent (10 s window) the adaptive rate accepts (default: 3).")
     g.add_argument("--batch-size", type=int, default=DEFAULT_BATCH, metavar="N",
                    help="GSO segments per sendmsg; clamped so one batch fits a 64 KiB "
                         "UDP datagram (52 at the default segment size).")
@@ -3652,11 +3728,18 @@ class EngineRun:
 
     # -- event handling ---------------------------------------------------
     def _tick_sender(self, e):
-        tot = e.get("total_blocks") or 0
-        sent = e.get("blocks_sent", 0)
-        pct = 100.0 * min(sent, tot) / tot if tot else 100
-        self.out.tick(f"[{pct:5.1f}%] sent {sent:,}/{tot:,} blocks  acked {e.get('acked', 0):,}  "
-                      f"resent {e.get('resent', 0):,}  workers {e.get('workers', 0)}")
+        # progress = pieces the receiver has ACKed (verified and written); blocks sent also counts every resend
+        want = e.get("want") or 0
+        acked = e.get("acked", 0)
+        if want:
+            pct = 100.0 * min(acked, want) / want
+            head = f"[{pct:5.1f}%] acked {acked:,}/{want:,} pieces  sent {e.get('blocks_sent', 0):,} blocks  "
+        else:   # an older engine without "want": fall back to blocks sent
+            tot = e.get("total_blocks") or 0
+            sent = e.get("blocks_sent", 0)
+            pct = 100.0 * min(sent, tot) / tot if tot else 100
+            head = f"[{pct:5.1f}%] sent {sent:,}/{tot:,} blocks  acked {acked:,}  "
+        self.out.tick(head + f"resent {e.get('resent', 0):,}  workers {e.get('workers', 0)}")
 
     def _tick_receiver(self, e):
         done, tgt = e.get("pieces_done", 0), e.get("target", 0)
@@ -3793,6 +3876,7 @@ def _engine_send_argv(a, manifest_path):
          "--timer", f"{a.timer:g}", "--done-grace", f"{a.done_grace:g}", "--max-retries", str(a.max_retries)]
     if a.rate:
         v += ["--rate", str(a.rate)]
+    v += ["--adapt", a.adapt, "--loss-tolerance", f"{a.loss_tolerance:g}"]
     if a.max_pieces:
         v += ["--max-pieces", str(a.max_pieces)]
     if a.allow_reroute:
@@ -4058,7 +4142,7 @@ def main(argv) -> int:
                             ("--read-cpu-workers", a.read_cpu_workers, 1),
                             ("--fec", a.fec, "off")):
         if val != dflt:
-            out.log(f"note: {flag} ignored (deferred)")
+            out.log(f"note: {flag} does nothing yet (deferred), and any non-default value makes --engine auto pick the Python engine")
 
     try:
         if a.manifest:

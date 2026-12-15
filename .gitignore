@@ -1,3 +1,6 @@
 .venv
 *__pycache__/
 *.pyc
+udp-engine*
+helo.mpk
+logs

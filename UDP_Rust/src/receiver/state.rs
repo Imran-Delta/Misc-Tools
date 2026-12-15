@@ -1465,6 +1465,13 @@ impl Core {
                         if !self.srcs[si].inflight.contains_key(&q32) {
                             let first = !self.srcs[si].outstanding.contains_key(&q32);
                             if self.request(si, q32, now, cooldown, qt, room > 0) {
+                                dbg_line!(
+                                    "zero-arrival piece {q32} requested: {} (frontier piece {hi_pid}, lag {lag} pieces, \
+                                     data gap {:.2}s, request #{})",
+                                    if stalled { "stream quiet" } else { "behind frontier" },
+                                    now - self.srcs[si].last_data_t,
+                                    self.srcs[si].outstanding.get(&q32).map_or(0, |o| o.1)
+                                );
                                 sent += 1;
                                 if first {
                                     room -= 1;
@@ -1536,6 +1543,11 @@ impl Core {
                             s.fin = Fin::Running;
                             s.last_ping = now;
                             spawn_final.push(si as u32);
+                            if let Some(p) = s.last_peer {
+                                // tell the sender right away that DONE is coming after the re-read (its --done-grace)
+                                s.ping_seq = s.ping_seq.wrapping_add(1);
+                                tx(&self.sock, p, OP_PING, &s.ping_seq.to_be_bytes());
+                            }
                         } else if now - s.last_ping >= 5.0 {
                             if let Some(p) = s.last_peer {
                                 s.last_ping = now;

@@ -59,6 +59,8 @@ const FLAGS: &[(&str, Kind)] = &[
     ("--dest", Kind::V),
     ("--segment-size", Kind::V),
     ("--rate", Kind::V),
+    ("--adapt", Kind::V),
+    ("--loss-tolerance", Kind::V),
     ("--batch-size", Kind::V),
     ("--gso-limit", Kind::V),
     ("--timer", Kind::V),
