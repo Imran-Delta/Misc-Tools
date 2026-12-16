@@ -877,6 +877,19 @@ def _resolve_send_paths(files: list, root: str) -> list:
         f"hint: pass --root as the directory CONTAINING {srcs[0]!r}")
 
 
+DISCARD = "@discard"         # --save-path value: check every piece in RAM, then drop it (link test, no disk)
+
+
+def _is_discard(path) -> bool:
+    """True for "@discard" and "@discard/<label>". A real folder of that name is still reachable as ./@discard."""
+    return bool(path) and str(path).replace("\\", "/").split("/")[0] == DISCARD
+
+
+def _discards(a) -> bool:
+    """Does this receiver run throw data away anywhere?"""
+    return a.send.lower() != "true" and (_is_discard(a.save_path) or any(_is_discard(r) for _, r in a.manisource or []))
+
+
 def _resolve_save_root(root: str, files: list) -> str:
     if not files:
         return root
@@ -1874,7 +1887,8 @@ class Source:
 
     def __init__(self, idx: int, slot: Slot, m: dict, seg: int, a):
         self.idx, self.slot, self.seg = idx, slot, seg
-        self.save_root = _resolve_save_root(slot.save_path, m["files"])
+        discard = _is_discard(slot.save_path)            # no paths = nothing is created, written or claimed
+        self.save_root = slot.save_path if discard else _resolve_save_root(slot.save_path, m["files"])
         self.piece_size  = int(m["piece_size"])
         self.piece_count = int(m["piece_count"])
         self.size        = int(m["size"])
@@ -1885,7 +1899,7 @@ class Source:
         self.cpp         = -(-self.piece_size // seg)
         self.target      = (min(self.piece_count, a.max_pieces)
                             if a.max_pieces else self.piece_count)
-        self.paths       = check_paths(self.save_root, self.files)    # spec 10
+        self.paths       = [] if discard else check_paths(self.save_root, self.files)    # spec 10
         self.verifier    = PieceVerifier(m, a.support, a.trust_embedded_map)
         self.tab4 = PiecesWritten(self.piece_count)
         self.inflight = {}
@@ -1967,6 +1981,8 @@ class Source:
                     fh.truncate(sz)
 
     def write_at(self, stream_off: int, data):
+        if not self.paths:                               # @discard: the piece was already hash-checked
+            return
         got, total = 0, len(data)
         while got < total:
             pos = stream_off + got
@@ -3636,7 +3652,8 @@ def build_parser():
                    help="Bind address; a bare port binds 0.0.0.0.")
     g.add_argument("--save-path", metavar="DIR",
                    help="Default save root; used by deferred --sourceid slots "
-                        "(each gets DIR/LABEL when there are several).")
+                        "(each gets DIR/LABEL when there are several). @discard = check every piece, keep nothing "
+                        "(link test; quote it in PowerShell).")
     g.add_argument("--sourceid", action="append", metavar="LABEL",
                    help="Declare a source slot. Nth --sourceid pairs with the Nth "
                         "--manisource; extra IDs are deferred slots filled by "
@@ -3815,6 +3832,9 @@ def _engine_dirs():
 _ENGINE_PROBE = {}
 
 
+_ENGINE_FEATURES: dict = {}     # path -> optional abilities the binary reports in --protocol
+
+
 def _engine_probe(path):
     """Run `--protocol`; -> (ok, why). A stale or foreign binary must never be used."""
     if path in _ENGINE_PROBE:
@@ -3822,6 +3842,7 @@ def _engine_probe(path):
     try:
         r = subprocess.run([path, "--protocol"], capture_output=True, timeout=10, stdin=subprocess.DEVNULL)
         info = json.loads(r.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
+        _ENGINE_FEATURES[path] = info.get("features") or []
         if info.get("protocol") != ENGINE_PROTOCOL or info.get("contract") != ENGINE_CONTRACT:
             res = (False, f"engine speaks protocol {info.get('protocol')}/contract {info.get('contract')}, "
                           f"udp.py needs {ENGINE_PROTOCOL}/{ENGINE_CONTRACT}")
@@ -3876,6 +3897,9 @@ def _engine_pick(a, out, manifests):
         bad = _engine_ineligible(a, manifests)
         if bad:
             path, why = None, "; ".join(bad)
+    if path and _discards(a) and "discard" not in _ENGINE_FEATURES.get(path, ()):
+        # an older engine would make a real folder called @discard, and a silent Python fallback would skew a speed test
+        raise RuntimeError(f"{path} is too old for --save-path {DISCARD}: get a new one (--bin get) or add --engine python")
     if path is None:
         if a.engine == "rust":
             raise RuntimeError(f"--engine rust: {why}")
@@ -4009,8 +4033,8 @@ class EngineRun:
             if rest.get("file"):
                 self.mfiles[rest["source"]] = rest["file"]
             self.out.event(ev, **rest)
-        elif ev == "source_done" and getattr(self.a, "verify_final", "full") != "full":
-            self.out.line(f"done\t{rest['source']}\t{rest['save_root']}")      # udp.py's own re-read was switched off
+        elif ev == "source_done" and (getattr(self.a, "verify_final", "full") != "full" or _is_discard(rest.get("save_root"))):
+            self.out.line(f"done\t{rest['source']}\t{rest['save_root']}")      # no second re-read: switched off, or @discard
             self.out.event(ev, **rest)
         elif ev == "source_done":
             t = threading.Thread(target=self._verify_source, args=(rest["source"], rest["save_root"]), daemon=True)
@@ -4372,6 +4396,8 @@ def main(argv) -> int:
             a.root = _expand_one_path(a.root, "--root")
         if a.save_path:
             a.save_path = _expand_one_path(a.save_path, "--save-path")
+        if _discards(a):
+            out.log(f"save path {DISCARD}: pieces are hash-checked then dropped, nothing is written")
         if a.manisource:
             a.manisource = [[_expand_one_path(x, "--manisource") for x in ms]
                             for ms in a.manisource]

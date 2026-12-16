@@ -66,6 +66,9 @@ impl SrcInfo {
     }
     /// Write `data` at a stream offset, split across files (`Source.write_at`).
     pub fn write_at(&self, files: &FileCache, stream_off: u64, data: &[u8]) -> io::Result<()> {
+        if self.paths.is_empty() {
+            return Ok(()); // @discard
+        }
         let (mut got, total) = (0usize, data.len());
         while got < total {
             let pos = stream_off + got as u64;
@@ -470,8 +473,10 @@ impl Core {
     pub fn register(&mut self, slot_i: usize, m: &Manifest) -> Result<usize, String> {
         m.engine_supported()?;
         let slot = &self.slots[slot_i];
-        let save_root = resolve_save_root(&slot.save_path, &m.files);
-        let paths = check_paths(&save_root, &m.files)?;
+        // "@discard[/label]": no paths, so nothing is created, written or claimed; pieces are still hash-checked
+        let discard = slot.save_path.starts_with("@discard");
+        let save_root = if discard { slot.save_path.clone() } else { resolve_save_root(&slot.save_path, &m.files) };
+        let paths = if discard { Vec::new() } else { check_paths(&save_root, &m.files)? };
         let canon: Vec<PathBuf> = paths.iter().map(|p| canon_path(p)).collect();
         for c in &canon {
             if let Some(owner) = self.claimed.get(c) {
@@ -543,6 +548,9 @@ impl Core {
             self.claimed.insert(c, self.slots[slot_i].label.clone());
         }
         self.srcs.push(Source::new(info, slot_i, crate::util::now()));
+        if discard {
+            self.srcs[idx as usize].fin = Fin::Ok; // nothing to re-read
+        }
         self.slots[slot_i].src = Some(idx as usize);
         let maxcpp = self.active().map(|s| s.info.cpp).max().unwrap_or(1);
         let buf = (maxcpp * seg).max(1);

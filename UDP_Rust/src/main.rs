@@ -92,7 +92,7 @@ fn main() {
         println!(
             "{}",
             serde_json::json!({
-                "engine": "udp-engine", "version": env!("CARGO_PKG_VERSION"), "protocol": PROTOCOL, "contract": CONTRACT,
+                "engine": "udp-engine", "version": env!("CARGO_PKG_VERSION"), "protocol": PROTOCOL, "contract": CONTRACT, "features": ["discard"],
                 "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
             })
         );
