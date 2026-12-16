@@ -589,8 +589,15 @@ impl Core {
         }
     }
 
-    fn free_slot(&self) -> Option<usize> {
-        self.slots.iter().position(|s| s.src.is_none() && !s.retired)
+    fn free_slot(&mut self) -> Option<usize> {
+        let free = self.slots.iter().position(|s| s.src.is_none() && !s.retired);
+        if free.is_some() || !self.cfg.open_ended {
+            return free;
+        }
+        // no ceiling: one spare slot, made when needed
+        let n = self.slots.len();
+        self.slots.push(Slot::new(&format!("auto{}", n + 1), self.cfg.save_path.clone().unwrap_or_default(), true));
+        Some(n)
     }
 
     /// `--max-sources`: the slot takes the sender's IP as its label (path-unsafe characters become `_`), unique via -2, -3..
@@ -602,7 +609,7 @@ impl Core {
             n += 1;
             label = format!("{base}-{n}");
         }
-        let multi = self.slots.len() > 1;
+        let multi = self.slots.len() > 1 || self.cfg.open_ended;
         let sp = self.cfg.save_path.clone().unwrap_or_default();
         let slot = &mut self.slots[slot_i];
         slot.save_path = if multi { sp.join(&label) } else { sp };
@@ -1816,6 +1823,9 @@ impl Core {
         let bw = self.st.bytes_written.load(Relaxed) as f64;
         m.insert("MBps".into(), json!(if el > 0.0 { (bw / el / 1e6 * 10.0).round() / 10.0 } else { 0.0 }));
         let srcs: Vec<&Source> = self.active().collect();
+        if !srcs.is_empty() && srcs.iter().all(|s| s.info.paths.is_empty()) {
+            m.insert("bytes_written".into(), json!(0)); // @discard: MBps is the receive rate, nothing went to disk
+        }
         let mut sources = serde_json::Map::new();
         for s in &srcs {
             let mut t = format!("{}/{}", s.n_written, s.info.target);
@@ -1859,13 +1869,16 @@ impl Core {
         m.insert("t3_hashes".into(), json!(self.t3.len()));
         m.insert("exit_reason".into(), json!(reason));
         let got_n = self.sources_done();
-        let ok = !self.srcs.is_empty() && done >= tgt && self.fatal.is_none() && srcs.iter().all(|s| s.all_written()) && got_n >= self.cfg.expect;
+        let ok = !self.srcs.is_empty() && done >= tgt && self.fatal.is_none() && srcs.iter().all(|s| s.all_written());
         let mut msg = String::new();
         if !ok {
             msg = format!("incomplete: {done}/{tgt} pieces ({reason})");
-            if got_n < self.cfg.expect {
-                msg += &format!("; {got_n} of {} expected sources finished", self.cfg.expect);
-            }
+        }
+        if got_n < self.cfg.expect {
+            // a shortfall is reported, it does not fail the run
+            let w = format!("only {got_n} of {} expected sources finished ({reason})", self.cfg.expect);
+            err(&format!("warning: {w}"));
+            event("warning", json!({"msg": w}));
         }
         (m, ok, msg)
     }

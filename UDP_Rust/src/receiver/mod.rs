@@ -93,6 +93,7 @@ pub struct Cfg {
     pub open_files: usize,
     pub max_sources: usize,
     pub expect: usize,
+    pub open_ended: bool, // --expect-sources with no --max-sources and no named slots: no ceiling
     pub verify_final: bool,
     pub save_path: Option<PathBuf>,
 }
@@ -159,6 +160,7 @@ impl Cfg {
             open_files: open_files as usize,
             max_sources: max_sources as usize,
             expect: expect as usize,
+            open_ended: expect > 0 && max_sources == 0 && a.all("--sourceid").is_empty() && a.get("--manifest").is_none(),
             verify_final: a.flag("--verify-final"),
             save_path: a.get("--save-path").map(PathBuf::from),
         })
@@ -363,7 +365,7 @@ fn build_slots(a: &Args, cfg: &Cfg) -> Result<(Vec<Slot>, Vec<(usize, Manifest, 
         pre.push((slots.len() - 1, m, raw));
     }
     let mut deferred: Vec<String> = ids.iter().skip(manis.len()).cloned().collect();
-    if deferred.is_empty() && pre.is_empty() && cfg.max_sources == 0 {
+    if deferred.is_empty() && pre.is_empty() && cfg.max_sources == 0 && cfg.expect == 0 {
         deferred.push("default".into());
     }
     if !deferred.is_empty() {
@@ -374,9 +376,13 @@ fn build_slots(a: &Args, cfg: &Cfg) -> Result<(Vec<Slot>, Vec<(usize, Manifest, 
             slots.push(Slot::new(lab, p, false));
         }
     }
-    if cfg.max_sources > slots.len() {
-        let sp = cfg.save_path.clone().ok_or_else(|| usage("--max-sources needs --save-path".into()))?;
-        for i in slots.len() + 1..=cfg.max_sources {
+    if cfg.max_sources > 0 && slots.len().max(cfg.expect) > cfg.max_sources {
+        return Err(usage(format!("--max-sources {} is below the named slots or --expect-sources", cfg.max_sources)));
+    }
+    let want = if cfg.open_ended { cfg.expect } else { cfg.max_sources };
+    if want > slots.len() {
+        let sp = cfg.save_path.clone().ok_or_else(|| usage("--max-sources / --expect-sources need --save-path".into()))?;
+        for i in slots.len() + 1..=want {
             slots.push(Slot::new(&format!("auto{i}"), sp.clone(), true));
         }
     }

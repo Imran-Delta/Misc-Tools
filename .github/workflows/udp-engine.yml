@@ -55,7 +55,7 @@ jobs:
           tool: cross
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.14"
       - name: "golden vectors, written by udp.py and manifest.py, checked bit-exact by the unit tests"
         run: |
           python -m pip install msgpack

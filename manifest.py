@@ -2208,7 +2208,7 @@ def _verify_mode(manifest_path, root, ignore_version,
     return 0
 
 
-# ── BitTorrent v2 (BEP 52) verification ───────────────────────────
+# ── BitTorrent verification (v2: BEP 52, v1: BEP 3) ───────────────────────────
 # Separate from the manifest format: a v2 torrent hashes every file on its own
 # (16 KiB SHA-256 leaves, merkle tree padded with zero hashes) and pieces never
 # span files, so it cannot be mapped onto one concatenated piece stream.
@@ -2361,7 +2361,7 @@ def _bt_check_file(path, length, proot, layer, piece_len, ex, max_pending, prog)
 
 
 def _verify_torrent(torrent_path, root, threads_arg, quiet):
-    """Verify files under ROOT against a BitTorrent v2 / hybrid .torrent (BEP 52). Exit 0 only if all match."""
+    """Verify files under ROOT against a .torrent: v2 / hybrid here (BEP 52), v1-only in _verify_torrent_v1."""
     try:
         with open(torrent_path, 'rb') as fh:
             raw = fh.read(64 << 20)
@@ -2374,9 +2374,8 @@ def _verify_torrent(torrent_path, root, threads_arg, quiet):
     try:
         meta = _bdecode(raw)
         info = meta[b'info']
-        if info.get(b'meta version') != 2:
-            _err("not a v2 or hybrid torrent (info has no 'meta version' 2); v1-only torrents are not supported")
-            return 1
+        if info.get(b'meta version') != 2:               # no v2 data: check the v1 SHA-1 pieces instead
+            return _verify_torrent_v1(torrent_path, root, info, threads_arg, quiet)
         piece_len = info[b'piece length']
         if (not isinstance(piece_len, int) or piece_len < _BT_BLOCK
                 or piece_len & (piece_len - 1)):
@@ -2471,6 +2470,11 @@ def _verify_torrent(torrent_path, root, threads_arg, quiet):
             prog.stop()
     elapsed = time.monotonic() - t0
 
+    return _bt_report(problems, results, len(files), total, elapsed)
+
+
+def _bt_report(problems, results, nfiles, total, elapsed):
+    """Print the bad files and the verdict (v1 and v2). Exit code: 0 only if every file matched."""
     n_ok = 0
     n_bad = len(problems)
     for parts, why in problems:
@@ -2489,8 +2493,158 @@ def _verify_torrent(torrent_path, root, threads_arg, quiet):
     verdict = f"{C.GREEN}PASS{C.RESET}" if n_bad == 0 else f"{C.RED}FAIL{C.RESET}"
     rate = total / elapsed / (1 << 20) if elapsed > 0 else 0.0
     sys.stderr.write(f"{C.GREY}result{C.RESET}        {verdict}  {C.WHITE}{n_ok:,} ok, {n_bad:,} bad"
-                     f" of {len(files):,} files  ({elapsed:.1f} s, {rate:,.0f} MiB/s){C.RESET}\n")
+                     f" of {nfiles:,} files  ({elapsed:.1f} s, {rate:,.0f} MiB/s){C.RESET}\n")
     return 0 if n_bad == 0 else 1
+
+
+def _verify_torrent_v1(torrent_path, root, info, threads_arg, quiet):
+    """v1 (BEP 3): SHA-1 pieces run across file borders, so a piece that touches a missing or wrong-size file cannot
+    be checked, and the good files sharing it are reported UNCHECKED. BEP 47 pad files count as zeros."""
+    try:
+        piece_len, pieces = info[b'piece length'], info[b'pieces']
+        if not isinstance(piece_len, int) or piece_len <= 0 or not isinstance(pieces, bytes) or len(pieces) % 20:
+            raise ValueError("bad 'piece length' or 'pieces'")
+        name = _bt_safe_part(info[b'name'])
+        single = b'files' not in info
+        files = []                                      # (parts, length, is_pad), in torrent order
+        for ent in ([{b'length': info[b'length'], b'path': [info[b'name']]}] if single else info[b'files']):
+            length, parts = ent[b'length'], tuple(_bt_safe_part(x) for x in ent[b'path'])
+            if not isinstance(length, int) or length < 0 or not parts:
+                raise ValueError("bad file entry")
+            files.append((parts, length, b'p' in ent.get(b'attr', b'')))
+        if len(pieces) // 20 != -(-sum(l for _, l, _ in files) // piece_len):
+            raise ValueError("piece count does not match the file sizes")
+    except (KeyError, TypeError, ValueError, AttributeError) as e:
+        _err(f"{torrent_path} is not a valid v1 torrent: {e}")
+        return 1
+    try:
+        threads_n = parse_threads(threads_arg)
+    except ValueError as e:
+        _err(str(e))
+        return 2
+
+    base = root
+    if not single:
+        cand = os.path.join(root, name)
+        base = cand if os.path.isdir(cand) else root     # ROOT may already be the content folder
+
+    paths, status = [], {}                               # status: file index -> (code, detail)
+    for i, (parts, length, pad) in enumerate(files):
+        path = os.path.join(base, *parts)
+        paths.append(path)
+        if pad:
+            continue
+        try:
+            st = os.stat(path)
+        except OSError:
+            status[i] = ('MISSING', '')
+            continue
+        if not os.path.isfile(path):
+            status[i] = ('NOTFILE', '')
+        elif st.st_size != length:
+            status[i] = ('SIZE', f"expected {length:,} bytes, found {st.st_size:,}")
+
+    total = sum(l for i, (_, l, pad) in enumerate(files) if not pad and i not in status)
+    if not quiet:
+        def _hdr(label, value):
+            sys.stderr.write(f"{C.GREY}{label:<14}{C.RESET}{C.WHITE}{value}{C.RESET}\n")
+        _hdr("verify", torrent_path)
+        _hdr("torrent", f"BitTorrent v1, name {name!r}")
+        _hdr("root", base)
+        _hdr("files", f"{sum(not pad for _, _, pad in files):,}")
+        _hdr("size", f"{Progress._fmt_size(total)}  ({total:,} bytes)")
+        _hdr("piece_size", Progress._fmt_size(piece_len))
+        _hdr("threads", f"{threads_n}")
+        _hdr("hash_alg", f"{C.PURPLE}sha1 (v1 pieces){C.RESET}")
+
+    bad, unchecked = {}, {}                              # file index -> piece numbers
+    buf, touched, poisoned, index = bytearray(), [], False, 0
+    pending = []
+    prog = Progress(total, 0, piece_len, enabled=not quiet)
+    t0 = time.monotonic()
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=threads_n)
+
+    def drain_one():
+        i, users, fut = pending.pop(0)
+        if fut.result() != pieces[i * 20:(i + 1) * 20]:
+            for u in users:
+                bad.setdefault(u, []).append(i)
+
+    def close_piece():
+        nonlocal buf, touched, poisoned, index
+        if poisoned:
+            for u in touched:
+                unchecked.setdefault(u, []).append(index)
+        else:
+            pending.append((index, touched, ex.submit(lambda d: hashlib.sha1(d).digest(), buf)))
+            if len(pending) >= threads_n * 2:
+                drain_one()
+        buf, touched, poisoned, index = bytearray(), [], False, index + 1
+
+    fill = 0                                             # bytes of the current piece accounted for
+    try:
+        if not quiet:
+            prog.start()
+        for i, (parts, length, pad) in enumerate(files):
+            fh = None
+            if not pad and i not in status and length:
+                try:
+                    fh = open(paths[i], 'rb')
+                    prog.set_file(paths[i])
+                except OSError as e:
+                    status[i] = ('MISSING', e.strerror or str(e))
+            left = length
+            while left:
+                want = min(left, piece_len - fill)
+                if not pad:
+                    touched.append(i)
+                if pad:
+                    buf += bytes(want)
+                elif fh is None:
+                    poisoned = True
+                else:
+                    data = fh.read(want)
+                    prog.add(len(data))
+                    buf += data
+                    if len(data) != want:                # the file shrank while we read it
+                        status[i] = ('SHORT', f"file ended in piece {index}")
+                        poisoned = True
+                        fh.close()
+                        fh = None
+                left -= want
+                fill += want
+                if fill == piece_len:
+                    close_piece()
+                    fill = 0
+            if fh:
+                fh.close()
+        if fill:
+            close_piece()
+        while pending:
+            drain_one()
+    except KeyboardInterrupt:
+        ex.shutdown(wait=False, cancel_futures=True)
+        _err("interrupted")
+        return 130
+    finally:
+        ex.shutdown(wait=True, cancel_futures=True)
+        if not quiet:
+            prog.stop()
+
+    results = []
+    for i, (parts, length, pad) in enumerate(files):
+        if pad:
+            continue
+        if i in status:
+            results.append((parts, length, (*status[i], [])))
+        elif i in bad:
+            results.append((parts, length, ('FAIL', '', bad[i])))
+        elif i in unchecked:
+            why = f"{len(unchecked[i])} piece(s) shared with a missing or wrong-size file"
+            results.append((parts, length, ('UNCHECKED', why, [])))
+        else:
+            results.append((parts, length, ('OK', '', [])))
+    return _bt_report([], results, len(results), total, time.monotonic() - t0)
 
 
 def _non_flag(s):
@@ -2568,7 +2722,7 @@ def _main(argv):
                    help="Re-hash ROOT and compare against MANIFEST.")
     g.add_argument('--torrent', nargs=2, default=None,
                    type=_non_flag, metavar=('TORRENT', 'ROOT'),
-                   help="Verify ROOT against a BitTorrent v2 / hybrid .torrent (BEP 52). "
+                   help="Verify ROOT against a BitTorrent v1, v2 or hybrid .torrent. "
                         "ROOT contains the torrent's folder (or file). Uses --threads and --quiet.")
     g.add_argument('--ignore-version', action='store_true',
                    help="Skip the format_version check.")

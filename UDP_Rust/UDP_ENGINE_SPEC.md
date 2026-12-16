@@ -55,8 +55,8 @@ Stays in Python (not ported): `--source` manifest building (manifest.py), custom
 | `--max-manifest` | 64 MiB | |
 | `--max-inflight` | 0 (was 64) | partial pieces in RAM; 0 = bounded only by `--recv-limit` (changed 2026-11-22, see §8 item 0) |
 | `--open-files` | 64 | output files kept open at once (new) |
-| `--max-sources` | 0 | total source slots; extra ones are automatic (new) |
-| `--expect-sources` | 0 | `--auto-exit` waits for N sources (new) |
+| `--max-sources` | 0 | ceiling on sources; unset = 1, or none with `--expect-sources` alone |
+| `--expect-sources` | 0 | `--auto-exit` waits for N sources; a shortfall at exit is a warning, not a failure |
 | `--source-timeout` | 30 s | |
 | `--ping-interval` | adaptive | |
 | `--exit-after` | idle 5 s, nprogress 30 s, total off, speed off, speed-write off | |

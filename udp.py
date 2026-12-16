@@ -2198,6 +2198,10 @@ class Receiver:
         for sl in self.slots:
             if sl.src is None and not sl.retired:
                 return sl
+        if getattr(self.a, "open_ended", False):      # no ceiling: one spare slot, made when needed
+            sl = Slot(f"auto{len(self.slots) + 1}", self.a.save_path, auto=True)
+            self.slots.append(sl)
+            return sl
         return None
 
     def _name_auto_slot(self, slot: Slot, addr):
@@ -2210,7 +2214,7 @@ class Receiver:
             n += 1
             label = f"{base}-{n}"
         slot.label = label
-        slot.save_path = os.path.join(self.a.save_path, label) if len(self.slots) > 1 else self.a.save_path
+        slot.save_path = os.path.join(self.a.save_path, label) if len(self.slots) > 1 or getattr(self.a, "open_ended", False) else self.a.save_path
 
     def _nrows(self, h) -> int:
         cur = self.t1.get(h)
@@ -3258,6 +3262,8 @@ class Receiver:
         s_ = self.st.as_dict()
         s_["elapsed_s"] = round(el, 3)
         s_["MBps"] = round(s_["bytes_written"] / el / 1e6, 1) if el > 0 else 0
+        if srcs and not any(s.paths for s in srcs):   # @discard: MBps is the receive rate, nothing went to disk
+            s_["bytes_written"] = 0
         s_["sources"] = {s.slot.label: f"{s.tab4.n}/{s.target}"
                          + (f" failed {len(s.failed)}" if s.failed else "") for s in srcs}
         s_["failed"] = sum(len(s.failed) for s in srcs)
@@ -3286,11 +3292,13 @@ class Receiver:
         tgt = sum(s.target for s in srcs) + sum(r[2] for r in self.retired)
         got_n = self._sources_done(srcs)
         ok = (self.n_registered > 0 and s_["pieces_done"] >= tgt and not self.fatal
-              and all(s.all_written for s in srcs) and got_n >= self.expect)
+              and all(s.all_written for s in srcs))
+        if got_n < self.expect:                       # a shortfall is reported, it does not fail the run
+            msg = f"only {got_n} of {self.expect} expected sources finished ({s_['exit_reason']})"
+            out.err(f"warning: {msg}")
+            out.event("warning", msg=msg)
         if not ok:
             msg = f"incomplete: {s_['pieces_done']}/{tgt} pieces ({s_['exit_reason']})"
-            if got_n < self.expect:
-                msg += f"; {got_n} of {self.expect} expected sources finished"
             out.err(f"error: {msg}")
             out.event("error", msg=msg)
         return 0 if ok else 1
@@ -3663,12 +3671,12 @@ def build_parser():
                    help="Preload a manifest and its save root. [!Needs a matching "
                         "--sourceid.]")
     g.add_argument("--max-sources", type=int, default=0, metavar="N",
-                   help="Total source slots. Slots beyond the declared --sourceid ones are made automatically, named "
+                   help="Ceiling on sources (default 1; no ceiling with --expect-sources alone). Extra slots are automatic, named "
                         "by the sender's IP when its manifest arrives, and save under --save-path/NAME. 0 = only the "
                         "declared slots.")
     g.add_argument("--expect-sources", type=int, default=0, metavar="N",
-                   help="Receiver ends (with --auto-exit) only once N sources are done, and exits 1 if fewer "
-                        "finished. 0 = as soon as every source that has appeared is done. Each finished source "
+                   help="Senders that should show up: --auto-exit waits for N, the other exit rules still apply, and a "
+                        "shortfall prints a warning. 0 = end as soon as every source that has appeared is done. Each finished source "
                         "prints `done<TAB>LABEL<TAB>SAVE_ROOT` on stdout (`failed<TAB>LABEL<TAB>COUNT` if it gave up).")
     g.add_argument("--max-manifest", type=size_arg, default=64 << 20, metavar="SIZE",
                    help="Largest manifest accepted from a peer.")
@@ -4481,7 +4489,7 @@ def main(argv) -> int:
             slots.append(sl)
             prebound.append((sl, load_manifest(mp)))
         deferred = ids[len(manis):]
-        if not deferred and not prebound and not a.max_sources:
+        if not deferred and not prebound and not a.max_sources and not a.expect_sources:
             deferred = ["default"]                    # bare receiver: one fetch slot
         if deferred:
             if not a.save_path:
@@ -4491,11 +4499,18 @@ def main(argv) -> int:
                 sp = (os.path.join(a.save_path, lab)  # fetched trees apart
                       if len(deferred) > 1 else a.save_path)
                 slots.append(Slot(lab, sp))
-        if a.max_sources > len(slots):                # automatic slots, named when a sender's manifest arrives
+        # --max-sources is a ceiling; --expect-sources only says who should show up. Expect without max (and no named
+        # slots) = no ceiling: more slots are added as senders appear.
+        if a.max_sources and max(len(slots), a.expect_sources) > a.max_sources:
+            out.err(f"error: --max-sources {a.max_sources} is below the named slots or --expect-sources")
+            return 2
+        a.open_ended = bool(a.expect_sources and not a.max_sources and not ids and not (a.manifest or a.source))
+        want = a.expect_sources if a.open_ended else a.max_sources
+        if want > len(slots):                         # automatic slots, named when a sender's manifest arrives
             if not a.save_path:
-                out.err("error: --max-sources needs --save-path")
+                out.err("error: --max-sources / --expect-sources need --save-path")
                 return 2
-            for i in range(len(slots) + 1, a.max_sources + 1):
+            for i in range(len(slots) + 1, want + 1):
                 slots.append(Slot(f"auto{i}", a.save_path, auto=True))
         if a.expect_sources > len(slots):
             out.err(f"error: --expect-sources {a.expect_sources} is more than the {len(slots)} slot(s)")
