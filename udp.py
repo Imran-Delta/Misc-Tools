@@ -48,6 +48,7 @@ import glob as _glob
 import hashlib
 import heapq
 import json
+import math
 import os
 import platform
 import queue
@@ -147,48 +148,236 @@ def _gso_selftest() -> Optional[str]:
 class Adapt:
     """Sender-side adaptive rate (--adapt on, the default; --rate is the ceiling). The receiver never says "slow down",
     but every lost datagram comes back as a resend request, so requested blocks / blocks sent is the loss signal.
-    Once a second: last-2 s ratio over 3x the tolerance -> cut 30% and hold 5 s; 10 s ratio within tolerance -> grow 10%.
-    Requests trail the send by seconds (the receiver waits out its reorder window first), hence the hold and the slow
-    growth: a fast ramp would overshoot the link several times before the first request arrives. Same rules as the
-    Rust engine."""
+    Brackets the link's capacity: lo = highest rate that stayed clean, hi = lowest that lost. Ramps x1.5 per step until
+    the first loss, falls back to lo, then halves the gap one 3 s probe at a time until hi is within 5% of lo, and
+    probes 5% above lo after 20 s without a change in case the link got faster. A step is judged only when its own
+    sends and the requests they cause (about 1 s later) are in: 3 s. Guards: if the target is not what limits the send
+    rate (sender CPU, a full socket buffer) it stops chasing it; if cutting the rate does not lower the loss it stops
+    cutting; it freezes for the last 3% of the first pass. Same rules as the Rust engine."""
     START, MIN, MAX = 4.0 * 1048576, 262144.0, 17179869184.0
-    GROW, CUT, HOLD, SAMPLE = 1.10, 0.70, 5.0, 500
+    GROW, SAMPLE, STEP_TICKS, REPROBE_TICKS = 1.5, 500, 3, 20
 
-    def __init__(self, cap: int, tol: float):
-        self.tol = tol
+    def __init__(self, cap: int, tol: float, start: int = 0, wire: float = 1272.0):
+        self.tol, self.wire = tol, wire
         self.cap = float(cap) if cap else self.MAX
-        self.rate = min(self.START, self.cap)
-        self.next_tick = self.hold_until = 0.0
-        self.ring = collections.deque(maxlen=11)       # (blocks sent, blocks requested), cumulative, one per second
+        self.rate = min(max(float(start) if start else self.START, min(self.MIN, self.cap)), self.cap)
+        self.lo, self.hi = 0.0, math.inf
+        self.ring = collections.deque(maxlen=6)        # (time, blocks sent, blocks requested), cumulative, one per second
+        self.next_tick = 0.0
+        self.ticks = self.step_at = self.amb = self.futile = 0
+        self.gave_up = False
+        self.first_loss = 0.0
+        self.last_loss = (0.0, 0.0)
 
-    def get(self, now: float, sent: int, req: int) -> float:
+    def get(self, now: float, sent: int, req: int, frozen: bool = False) -> float:
         if not self.ring:
-            self.ring.append((sent, req))
+            self.ring.append((now, sent, req))
             self.next_tick = now + 1.0
         elif now >= self.next_tick:
             self.next_tick = now + 1.0
-            self.ring.append((sent, req))
-            self._step(now)
+            self.ring.append((now, sent, req))
+            self.ticks += 1
+            if not frozen and not self.gave_up:
+                self._step()
         return self.rate
 
-    def _step(self, now: float):
-        if now < self.hold_until:
-            return
+    def _step(self):
         r = self.ring
-        s1, r1 = r[-1]
+        if len(r) < 4 or self.ticks < self.step_at + self.STEP_TICKS:
+            return
+        # sends over the last two whole seconds before the previous tick, the requests they caused over the last two
+        t3, s3, _ = r[-4]
+        t1, s1, _ = r[-2]
+        ds = s1 - s3
+        d1, d2 = r[-3][1] - s3, s1 - r[-3][1]
+        # a window with a stalled second (the start-up wait, a pause) says nothing about the rate: no verdict
+        if ds < self.SAMPLE or min(d1, d2) * 10 < max(d1, d2):
+            return
+        f = (r[-1][2] - r[-3][2]) / ds
+        actual = ds * self.wire / max(t1 - t3, 0.5)
+        limited = actual < 0.8 * self.rate
+        eff = min(self.rate, actual * 1.1) if limited else self.rate
+        if f > 3 * self.tol:
+            loss = True
+        elif f > self.tol:
+            self.amb += 1
+            loss = self.amb >= 2
+        else:
+            self.amb = 0
+            loss = False
+        if loss:
+            self.amb = 0
+            self._on_loss(f, eff)
+        elif f <= self.tol:
+            self._on_clean(eff, actual, limited)
 
-        def frac(p):
-            return (r1 - p[1]) / (s1 - p[0]) if s1 - p[0] >= self.SAMPLE else None
-        win, fast = frac(r[0]), frac(r[max(0, len(r) - 3)])
-        old = self.rate
-        if fast is not None and fast > 3 * self.tol:
-            self.rate = max(self.rate * self.CUT, self.MIN)
-            self.hold_until = now + self.HOLD
-        elif win is None or win <= self.tol:
-            self.rate = min(self.rate * self.GROW, self.cap)
-        if abs(self.rate - old) > 1.0:
-            f = lambda x: "n/a" if x is None else f"{x * 100:.1f}%"
-            dlog("adapt", f"{old / 1048576:.2f} -> {self.rate / 1048576:.2f} MiB/s (10 s window {f(win)}, last 2 s {f(fast)})")
+    def _on_loss(self, f: float, eff: float):
+        if self.first_loss == 0.0:
+            self.first_loss = eff
+        lr, lf = self.last_loss
+        self.futile = self.futile + 1 if (lr > 0 and eff < 0.8 * lr and f >= 0.8 * lf) else 0
+        self.last_loss = (eff, f)
+        if self.futile >= 2:
+            self.gave_up = True
+            self._set(self.first_loss, f"loss {f * 100:.0f}% no longer follows the rate: stopped adapting")
+            return
+        self.hi = min(self.hi, eff)
+        if self.lo >= self.hi:
+            self.lo = 0.85 * self.hi
+        self._set(self.lo if self.lo > 0 else 0.7 * self.hi, f"loss {f * 100:.1f}% at {eff / 1048576:.2f} MiB/s")
+
+    def _on_clean(self, eff: float, actual: float, limited: bool):
+        self.futile = 0
+        self.lo = max(self.lo, min(eff, actual))       # credit only what was really sent without loss
+        if self.lo >= self.hi:
+            self.hi = math.inf
+        idle = self.ticks - self.step_at >= self.REPROBE_TICKS
+        if limited:
+            # the target is not what limits the send rate: hug what the sender really achieves, probe up now and then
+            nxt = self.rate * 1.3 if idle else min(actual * 1.3, self.rate)
+            why = "target not reached, following the real rate"
+        elif math.isinf(self.hi):
+            nxt, why = self.rate * self.GROW, "clean, ramping"
+        elif self.hi > self.lo * 1.05:
+            nxt, why = 0.5 * (self.lo + self.hi), "clean, narrowing"
+        elif idle:
+            self.hi *= 1.15
+            nxt, why = min(self.lo * 1.05, self.hi), "settled, probing a little higher"
+        else:
+            return
+        self._set(nxt, why)
+
+    def _set(self, to: float, why: str):
+        to = min(max(to, min(self.MIN, self.cap)), self.cap)
+        if abs(to - self.rate) < 1.0:
+            return
+        hi = "none" if math.isinf(self.hi) else f"{self.hi / 1048576:.2f}"
+        dlog("adapt", f"{self.rate / 1048576:.2f} -> {to / 1048576:.2f} MiB/s ({why}; clean up to {self.lo / 1048576:.2f}, loss from {hi})")
+        self.rate = to
+        self.step_at = self.ticks
+
+
+# ── link cache ─────────────────────────────────────────────────────
+# What the adaptive sender learned about a link (clean speed, where loss starts) is kept in links.txt so the next
+# transfer to the same peer starts near it instead of ramping from 4 MiB/s. A starting hint only: a wrong or stale
+# line costs one ramp. UDP_MANIFEST_TRANSFER (shared with manifest.py) names the folder, or turns the cache off.
+
+CACHE_DIRNAME = "UDP_Manifest_PyRust"
+LINK_FILE, LINK_TTL, LINK_MAX, LINK_START_FRAC = "links.txt", 24 * 3600, 64, 0.8
+_LAST_SUMMARY: dict = {}       # the sender's final summary, set by whichever engine ran
+
+
+def _cache_dir() -> Optional[str]:
+    v = os.environ.get("UDP_MANIFEST_TRANSFER", "").strip()
+    if v.lower() in ("off", "0", "no", "none"):
+        return None
+    if v:
+        return v
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    else:
+        base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(base, CACHE_DIRNAME)
+
+
+def _link_key(dest: str) -> Optional[tuple]:
+    """(local ip, peer host): the local address says which of our networks the path goes out on. A connected UDP
+    socket picks its source address without sending anything."""
+    try:
+        host, port, fam = parse_dest(dest)
+        with socket.socket(fam, socket.SOCK_DGRAM) as sk:
+            sk.connect((host, port))
+            return sk.getsockname()[0], host
+    except (OSError, ValueError):
+        return None
+
+
+def _link_read(path: str) -> list:
+    rows = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for ln in f:
+                if ln.startswith("#"):
+                    continue
+                d = dict(w.split("=", 1) for w in ln.split() if "=" in w)   # unknown keys are kept out of the way, not an error
+                try:
+                    rows.append({"local": d["local"], "peer": d["peer"], "link": int(d["link"]),
+                                 "loss_at": int(d.get("loss_at", 0)), "t": int(d["t"])})
+                except (KeyError, ValueError):
+                    pass
+    except OSError:
+        pass
+    return rows
+
+
+def _link_lookup(key: tuple) -> int:
+    """Cached clean speed (bytes/s) for this link, 0 if none or older than a day."""
+    d = _cache_dir()
+    if not d or not key:
+        return 0
+    for r in _link_read(os.path.join(d, LINK_FILE)):
+        if (r["local"], r["peer"]) == key and time.time() - r["t"] <= LINK_TTL:
+            return r["link"]
+    return 0
+
+
+def _link_store(key: tuple, link: int, loss_at: int) -> Optional[str]:
+    """Write this link's line (atomic replace, newest first, 64 lines). Returns the file path, None if it could not."""
+    d = _cache_dir()
+    if not d or not key:
+        return None
+    path = os.path.join(d, LINK_FILE)
+    try:
+        now = int(time.time())
+        rows = [r for r in _link_read(path) if (r["local"], r["peer"]) != key and now - r["t"] <= LINK_TTL]
+        rows.insert(0, {"local": key[0], "peer": key[1], "link": link, "loss_at": loss_at, "t": now})
+        os.makedirs(d, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix="links.", suffix=".tmp", dir=d)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("# UDP_Manifest_PyRust link cache: one line per link, bytes/s, t = unix time. Safe to delete.\n")
+            for r in rows[:LINK_MAX]:
+                f.write(f"local={r['local']} peer={r['peer']} link={r['link']} loss_at={r['loss_at']} t={r['t']}\n")
+        os.replace(tmp, path)
+        return path
+    except OSError:
+        return None
+
+
+def _link_start(a, out) -> Optional[tuple]:
+    """Before a send: fill a.start_rate from the cache (80% of the cached clean speed) unless given. Returns the key."""
+    if a.adapt != "on":
+        return None
+    key = _link_key(a.dest)
+    if key and not a.start_rate:
+        cached = _link_lookup(key)
+        if cached:
+            a.start_rate = int(cached * LINK_START_FRAC)
+            out.log(f"link cache: starting at {a.start_rate / 1e6:.1f} MB/s (80% of {cached / 1e6:.1f} MB/s last time)")
+    return key
+
+
+def _link_finish(key: Optional[tuple], a, out):
+    """After a send: say what the link looked like and keep it if it is news."""
+    s = dict(_LAST_SUMMARY)
+    _LAST_SUMMARY.clear()
+    if not key or not s.get("done") or a.adapt != "on":
+        return
+    if s.get("adapt_gave_up"):
+        out.log("link: resend requests did not follow the rate, so no speed was learned (not saved)")
+        return
+    link, loss = int(s.get("link_MBps", 0) * 1e6), int(s.get("loss_point_MBps", 0) * 1e6)
+    if link <= 0:
+        return
+    cached = _link_lookup(key)
+    if loss <= 0 and link <= cached:
+        out.log(f"link: at least {link / 1e6:.1f} MB/s clean, no loss seen")
+        return
+    where = _link_store(key, link, loss)
+    tail = f", saved to {where}" if where else " (could not save)"
+    if loss > 0:
+        out.log(f"link: about {link / 1e6:.1f} MB/s clean, loss from {loss / 1e6:.1f} MB/s{tail}")
+    else:
+        out.log(f"link: at least {link / 1e6:.1f} MB/s clean, no loss seen{tail}")
 
 
 def _nack_str(s: str) -> bytes:
@@ -1031,7 +1220,7 @@ class SenderRun:
         self.max_workers = max(1, a.gso_limit // per_gso)
         self.sem = threading.BoundedSemaphore(self.max_workers)
         self.rate = a.rate or 0
-        self.adapt = Adapt(self.rate, a.loss_tolerance / 100.0) if a.adapt == "on" else None
+        self.adapt = Adapt(self.rate, a.loss_tolerance / 100.0, a.start_rate or 0, self.slot + 28) if a.adapt == "on" else None
         self._next_t = 0.0
 
         self.first_last_bid = self.plan.chunks_in_piece(0) - 1
@@ -1330,7 +1519,8 @@ class SenderRun:
             self.sem.release()
             return
         now = time.monotonic()
-        rate = self.adapt.get(now, self.st["blocks_sent"], self.st["req_blocks"]) if self.adapt else self.rate
+        frozen = self.hi_block >= self.total // 100 * 97       # only resends are left
+        rate = self.adapt.get(now, self.st["blocks_sent"], self.st["req_blocks"], frozen) if self.adapt else self.rate
         if rate:
             self._next_t = max(self._next_t, now) + n * (self.slot + 28) / rate
             lag = self._next_t - now
@@ -1403,7 +1593,7 @@ class SenderRun:
             out.log("note: " + self.batch_note)
         if DEBUG:
             dlog("send", f"dest {fmt_addr(self.tx.dest)} slot {self.slot}B batch {self.batch} "
-                         f"workers<={self.max_workers} rate={self.rate or 'unpaced'} "
+                         f"workers<={self.max_workers} rate={self.rate or ('adaptive' if self.adapt else 'unpaced')} "
                          f"{self.total} blocks in {self.plan.piece_count} piece(s)")
         out.log("send path   : " + ("GSO sendmsg+UDP_SEGMENT" if self.tx.gso_ok and self.batch > 1
                                      else "send() loop"))
@@ -1483,6 +1673,9 @@ class SenderRun:
             "mnck_blocks": self.st["mnck_blocks"], "send_err": self.st["send_err"],
             "foreign": self.st["foreign"], "peak_workers": self.peak_live, "wire_bytes": wire,
             "rate_final_MBps": round((self.adapt.rate if self.adapt else 0) / 1e6, 1),
+            "link_MBps": round((self.adapt.lo if self.adapt else 0) / 1e6, 1),
+            "loss_point_MBps": round((self.adapt.hi if self.adapt and not math.isinf(self.adapt.hi) else 0) / 1e6, 1),
+            "adapt_gave_up": bool(self.adapt and self.adapt.gave_up),
             "elapsed_s": round(el, 3),
             "wire_MBps": round(wire / el / 1e6, 1) if el > 0 else 0,
             "done": self.done_evt.is_set(), "done_by_acks": self.done_by_acks,
@@ -1490,6 +1683,7 @@ class SenderRun:
         if self.tx.gso_note:
             out.log("note: " + self.tx.gso_note)
         out.log("")
+        _LAST_SUMMARY.update(summ)
         out.kv("summary", summ)
         if self.fatal:
             out.err(f"error: {self.fatal[0]}")
@@ -3410,10 +3604,12 @@ def build_parser():
                         "own rate under this; with --adapt off it is a fixed pace, and unpaced if omitted. "
                         "[!Unpaced, a slow receiver drops most datagrams.]")
     g.add_argument("--adapt", choices=("on", "off"), default="on",
-                   help="Adaptive rate: raise 10 percent per second while resend requests stay within --loss-tolerance, cut 30 percent when "
-                        "they pass 3x it (default: on).")
+                   help="Adaptive rate: ramp up until resend requests pass --loss-tolerance, then narrow in on the highest clean rate "
+                        "(default: on).")
+    g.add_argument("--start-rate", type=size_arg, metavar="BYTES/S",
+                   help="Rate the adaptive search starts at (default: 80 percent of the cached link speed, else 4 MiB/s).")
     g.add_argument("--loss-tolerance", type=pct_arg, default=3.0, metavar="PCT",
-                   help="Resend requests / blocks sent (10 s window) the adaptive rate accepts (default: 3).")
+                   help="Resend requests / blocks sent the adaptive rate accepts (default: 3).")
     g.add_argument("--batch-size", type=int, default=DEFAULT_BATCH, metavar="N",
                    help="GSO segments per sendmsg; clamped so one batch fits a 64 KiB "
                         "UDP datagram (52 at the default segment size).")
@@ -3802,6 +3998,8 @@ class EngineRun:
                 (self._tick_sender if self.sending else self._tick_receiver)(e)
             self.out.event("progress", **rest)
         elif ev == "summary":
+            if self.sending:
+                _LAST_SUMMARY.update(rest)
             self.out.kv("summary", rest)
         elif ev == "log":
             self.out.log(e.get("msg", ""))
@@ -3896,6 +4094,8 @@ def _engine_send_argv(a, manifest_path):
     if a.rate:
         v += ["--rate", str(a.rate)]
     v += ["--adapt", a.adapt, "--loss-tolerance", f"{a.loss_tolerance:g}"]
+    if a.start_rate:
+        v += ["--start-rate", str(a.start_rate)]
     if a.max_pieces:
         v += ["--max-pieces", str(a.max_pieces)]
     if a.allow_reroute:
@@ -4207,6 +4407,7 @@ def main(argv) -> int:
             m, raw = _resolve(a, out)
             out.log("manifest ready")
             eng = _engine_pick(a, out, [m])
+            lkey = _link_start(a, out)
             if a.start_delay > 0:
                 out.log(f"waiting {a.start_delay:g} s before sending")
                 if STOP.wait(a.start_delay):
@@ -4224,8 +4425,11 @@ def main(argv) -> int:
                     if tmpf:
                         os.unlink(tmpf)
                 if rc is not None:
+                    _link_finish(lkey, a, out)
                     return rc
-            return SenderRun(a, m, raw, out).run()
+            rc = SenderRun(a, m, raw, out).run()
+            _link_finish(lkey, a, out)
+            return rc
 
         ids = list(a.sourceid or [])
         manis = list(a.manisource or [])
