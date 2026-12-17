@@ -1,9 +1,9 @@
 [package]
 name = "udp-engine"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "UDP transfer engine: the sender and receiver of udp.py in Rust. Launched by udp.py, never by hand."
-license = "MIT"
+license = "BSD-3 Clause"
 publish = false
 
 [[bin]]

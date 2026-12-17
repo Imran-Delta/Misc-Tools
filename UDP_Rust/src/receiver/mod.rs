@@ -399,7 +399,7 @@ fn setup_and_run(a: &Args, cfg: Arc<Cfg>) -> Result<i32, (i32, String)> {
     let sock = Arc::new(sock);
     let local = sock.local_addr().map_err(|e| (crate::EXIT_FAIL, e.to_string()))?;
     crate::dbg_line!("receiver bound {local}; SO_RCVBUF={rcvbuf}");
-    // the very first event: udp.py waits for it (the daemon waits <= 15 s for the port)
+    // the very first event: udp.py waits for it (a calling program may wait on it to learn the port)
     event("listening", json!({"addr": format!("{}:{}", local.ip(), local.port()), "ip": local.ip().to_string(), "port": local.port()}));
 
     let st = Arc::new(Stats::default());

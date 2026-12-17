@@ -363,7 +363,7 @@ Counters in `summary` (receiver): `datagrams, crc_fail, bad_frame, bad_len, bad_
 ## 7. Engine contract udp.py ↔ Rust  **[PROPOSAL — needs your decision]**
 
 **Launch.** `udp.py` resolves everything, then runs `udp-engine-<target>` (next to udp.py) with flags named and behaving exactly like udp.py's, but only the resolved ones:
-- sender: `--mode send --manifest FILE --root DIR --dest H:P --segment-size --rate --batch-size --gso-limit --timer --done-grace --max-retries --max-pieces --allow-reroute --no-ack`
+- sender: `--mode send --manifest FILE --root DIR --dest H:P --segment-size --rate --adapt --loss-tolerance --start-rate --batch-size --gso-limit --timer --done-grace --max-retries --max-pieces --allow-reroute --no-ack`
 - receiver: `--mode recv --listen … --save-path … [--sourceid/--manisource …] --segment-size --max-retries --max-pieces --start-timeout --auto-exit --exit-after … --source-timeout --ping-interval --stall --mnck-blocks --mnck-interval --reorder-window --max-inflight --recv-limit --verify-workers --reuse-buffer --max-manifest --delete-completed-sources --save-manifest FILE`
 - `--debug` / `-x` forwarded.
 - The manifest is always a **file** (udp.py builds or loads it, or the engine writes the fetched one with `--save-manifest`), so udp.py can verify it afterwards.
@@ -380,6 +380,8 @@ Counters in `summary` (receiver): `datagrams, crc_fail, bad_frame, bad_len, bad_
 3. `hash_alg == "blake2b"`, no `hash_map`, no `--support`, no `--trust-embedded-map`;
 4. no unsupported flag (the deferred ones);
 5. (receiver) feature tier supported (see Q1).
+
+**Optional abilities.** `--protocol` also reports `features`. `"discard"`: the receiver accepts `--save-path @discard` (pieces are hash-checked in RAM, nothing is created or written, no final re-read, summary `bytes_written` = 0 when every source discards). An engine without it is refused with an error, not replaced by Python.
 If the engine fails **before** the transfer starts (cannot launch, bad protocol number, bad args) → fall back to Python. A crash mid-transfer is treated like a udp.py crash today (the daemon's next tick retries).
 
 **Final verification (decided).** Both sides re-verify the same data in full against the manifest's `full_hash`: first the engine (`--verify-final`, after the last piece is written, reading the files from disk), then udp.py after the engine exits 0 (`manifest.py --manisource MANIFEST ROOT` already does exactly this: it re-hashes ROOT and compares pieces and `full_hash`). `full_hash` (manifest.py `hash_stream`): hash object = `hash_alg` keyed with `salt`, `digest_size = 64` (FULL_HASH_SIZE).

@@ -1577,7 +1577,7 @@ impl Core {
                     s.notified = true;
                     s.done_left = 3;
                     s.next_done = now;
-                    self.close_source_files(si); // release the files first: the daemon moves them
+                    self.close_source_files(si); // release the files first, so they can be moved
                     let s = &self.srcs[si];
                     event("source_done", json!({"source": s.info.label, "pieces": s.n_written, "save_root": s.info.save_root.to_string_lossy()}));
                 }
