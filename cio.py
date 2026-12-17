@@ -1615,6 +1615,7 @@ def _terminal_ask(src, dest):
 
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    # hidden entry: this script relaunched with elevation, to redo the operations that were refused
     if len(argv) == 3 and argv[0] == "--elevated-apply":
         return elevated_apply(argv[1], argv[2])
     ap = argparse.ArgumentParser(prog="cio.py", description="Batch file jobs from one text file.",

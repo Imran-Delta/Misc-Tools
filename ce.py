@@ -1830,6 +1830,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
 def cmd_split(args: argparse.Namespace,
               progress_callback: ProgressCallback = None,
               confirm_proceed: Optional[Callable[[str], bool]] = None) -> int:
+    """The split command; returns the exit code. confirm_proceed, if given, replaces the y/n prompt."""
     sources = [resolve_path(p) for p in args.source]
     sources = [p for p in sources if p and os.path.isdir(p)]
     if not sources:

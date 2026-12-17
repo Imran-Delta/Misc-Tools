@@ -14,8 +14,7 @@ Settings live in ONE json file, gui.json, next to this module, shared by every G
     density       "comfortable" | "compact" (font size and padding)
     console_font  console font size, 8..20
 The file is optional: missing, unreadable or read-only folder -> built-in defaults, nothing breaks. Keys this module does not know are kept.
-Palettes follow the project's dark-mode guide (bg < surface < surface2 < surface3, off-white text, one accent) and are the same six as the
-rsys status page.
+Palettes follow the project's dark-mode guide (bg < surface < surface2 < surface3, off-white text, one accent) and are a fixed set of six.
 """
 import json
 import os

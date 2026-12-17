@@ -792,6 +792,7 @@ class RawRunner:
         self.round_num  = 0
 
     async def _one_round(self):
+        """One round of probes: a JSON line per result, then a summary line."""
         self.round_num += 1
         results = []
 

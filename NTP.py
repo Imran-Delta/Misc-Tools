@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-NTP.py — the Daemon's UTC clock. Several NTP servers are asked at once, outliers are dropped, and the one offset that results is
-applied to every timestamp the Daemon uses, so all nodes agree on the second a week changes.
+NTP.py — a corrected UTC clock. Several NTP servers are asked at once, outliers are dropped, and the one offset that results is
+applied to every timestamp the caller takes from now(), so separate machines agree on the second a week changes.
 
 Public API:
     now()    -> float     UTC seconds: the local clock plus the last measured offset (0 until a sync has worked)
@@ -45,7 +45,7 @@ SPREAD_TIGHT     = 0.200             # s: the offsets agree
 SPREAD_LOOSE     = 2.0               # s: beyond this, only trusted servers count
 RTT_MAX          = 1.0               # s: a slower round trip hides up to rtt/2 of error, so it is used only when nothing better answered
 
-HALFD            = 21600.0           # regular sync interval (the Daemon's HALFD)
+HALFD            = 21600.0           # regular sync interval
 BEFORE_CHANGE    = (7200.0, 3600.0, 60.0)   # extra samples this long before a week change
 AFTER_CHANGE     = 60.0              # and one this long after it (nothing at the change itself)
 
