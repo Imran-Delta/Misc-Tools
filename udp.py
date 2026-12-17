@@ -11,6 +11,17 @@ Sender   : reader -> GSO buffer -> spawn-per-GSO workers -> UDP; a listener
 Receiver : recv thread -> piece buffers -> verify workers -> disk; the main
            thread is the supervisor (ACK/NACK/MNCK/DONE, loss recovery).
 
+Engines  : the Python code here, or the Rust binary udp-engine (--engine auto|rust|
+           python, --bin get|compile). Manifest building, help, progress display
+           and the link cache stay in Python either way.
+Pacing   : --adapt (default on) finds the rate the link can carry from how many
+           blocks get re-requested; --rate is the ceiling. What it learns is saved
+           per peer in links.txt and sets the next run's starting rate.
+Slots    : --max-sources is a hard ceiling (default 1). --expect-sources says how
+           many should show up (a shortfall warns at exit); with no
+           --max-sources, named slots or --manifest it lifts the ceiling.
+--save-path @discard : receive and hash-check in RAM, write nothing (link test).
+
 Observability: --emit=events -> JSON lines on stdout; --emit=progress ->
 ticker + logs on stderr; --emit=none -> errors only. Default: progress when
 stderr is a TTY, else none. Errors always go to stderr.
@@ -30,7 +41,8 @@ slots: label | save_path | ip), Table 3 sparse duplicate tracker. Duplicate
 hashes are normal. A receiver with no manifest for a peer asks for one
 (NACK "manifest"); the sender serves it as a fake piece.
 
-DEFERRED (spec only, no runnable logic; flags are accepted and ignored):
+DEFERRED (spec only, no runnable logic; the three flags below are accepted and do
+nothing, but a non-default value still makes --engine auto pick the slower Python engine):
   --io-workers>1        parallel readers, each owns a contiguous block range
   --read-cpu-workers>1  two-stage sender (reader + pack workers, pack queue)
   --fec=raptorq|rs      forward error correction
@@ -260,7 +272,7 @@ class Adapt:
 # ── link cache ─────────────────────────────────────────────────────
 # What the adaptive sender learned about a link (clean speed, where loss starts) is kept in links.txt so the next
 # transfer to the same peer starts near it instead of ramping from 4 MiB/s. A starting hint only: a wrong or stale
-# line costs one ramp. UDP_MANIFEST_TRANSFER (shared with manifest.py) names the folder, or turns the cache off.
+# line costs one ramp. UDP_MANIFEST_TRANSFER names the folder, or turns the cache off.
 
 CACHE_DIRNAME = "UDP_Manifest_PyRust"
 LINK_FILE, LINK_TTL, LINK_MAX, LINK_START_FRAC = "links.txt", 24 * 3600, 64, 0.8
@@ -1776,7 +1788,7 @@ class FileCache:
       * a failed write drops that handle and retries once on a fresh one (the file may have been replaced meanwhile);
         the second failure raises, as the old code did;
       * a source's files are closed when it completes, before it is reported done (an open handle blocks rename and
-        delete on Windows, and the daemon moves the files), and everything is closed at exit."""
+        delete on Windows, and the caller may move the files), and everything is closed at exit."""
     PWRITE = hasattr(os, "pwrite")
 
     def __init__(self, cap: int = 64):
@@ -3032,7 +3044,7 @@ class Receiver:
                 if not s.notified:                          # start the DONE burst
                     s.notified = True
                     s.done_left, s.next_done = 3, now
-                    s.close_files()                         # release the files first: the daemon moves them
+                    s.close_files()                         # release the files first, so they can be moved
                     self.out.line(f"done\t{s.slot.label}\t{s.save_root}")
                     self.out.event("source_done", source=s.slot.label, pieces=s.tab4.n, save_root=s.save_root)
                 if s.done_left and now >= s.next_done:      # spec 9.6, non-blocking

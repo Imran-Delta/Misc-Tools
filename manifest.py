@@ -7,6 +7,13 @@ Convert a set of sources (files, directories, or both) into a manifest:
 a byte-offset piece list with hashes. Pure content description. No notion
 of transfer, peers, or protocol.
 
+Modes:
+  --source PATH...         build a manifest (--dest FILE|ram)
+  --manisource MANI ROOT   re-hash ROOT and compare it with a manifest
+  --torrent TORRENT ROOT   check ROOT against a BitTorrent v1, v2 or hybrid .torrent
+The paths given to --manisource and --torrent may be wildcards (glob_expand.py
+when it sits beside this file, else the built-in matching).
+
 The manifest is the wire format: peers receive it to learn the piece
 layout and how to verify each piece, so a received manifest is
 untrusted input. Verification never imports code named by a manifest
@@ -21,7 +28,7 @@ window  — memory bound: how many piece buffers may exist at once.
           Derived from --max-inflight // piece_size. Independent of threads.
 threads — CPU bound: how many hashers run concurrently.
 
-Peak memory = window * piece_size, bounded by MAX_INFLIGHT_BYTES.
+Peak memory = window * piece_size, bounded by --max-inflight (default MAX_INFLIGHT_BYTES).
 Stdout is the product: the msgpack payload (--dest ram) in build mode,
 the verdict line(s) in verify mode. Everything else goes to stderr.
 """
@@ -583,6 +590,7 @@ class Progress:
             self._render()
 
     def _render(self):
+        """Redraw the three-line progress block in place; the shown rate is smoothed."""
         with self.lock:
             done, cur_f = self.done, self._file
             live_b, max_b, peak_b = self._live_b, self._max_b, self._peak_b
@@ -924,6 +932,20 @@ def _expand_source_list(items):
         else:
             out.extend(_glob_expand(s))
     return out
+
+
+def _one_path(spec: str, what: str) -> str:
+    """One path for --torrent / --manisource. cmd and PowerShell do not expand wildcards, so it is done here:
+    with glob_expand.py when it sits beside this file (an existing name wins over reading [..] as a pattern),
+    else with _glob_expand, so manifest.py copied on its own still works."""
+    try:
+        import glob_expand
+    except ImportError:
+        found = [spec] if os.path.exists(spec) else _glob_expand(spec)
+        if len(found) != 1:
+            raise ValueError(f"{what}: wildcard {spec!r} matched {len(found)} entries; need exactly 1")
+        return found[0]
+    return glob_expand.expand_one(spec, what)
 
 
 # ── support parser ─────────────────────────────────────────────────
@@ -2353,6 +2375,7 @@ def _bt_check_file(path, length, proot, layer, piece_len, ex, max_pending, prog)
                     drain_one()
                 return 'SHORT', f"file ended in piece {i}", bad
             pending.append((i, ex.submit(_bt_data_root, data, piece_blocks)))
+            prog.set_buffers(len(pending), max_pending, max(prog._peak_b, len(pending)))
             if len(pending) >= max_pending:
                 drain_one()
         while pending:
@@ -2360,7 +2383,15 @@ def _bt_check_file(path, length, proot, layer, piece_len, ex, max_pending, prog)
     return ('OK', '', []) if not bad else ('FAIL', '', bad)
 
 
-def _verify_torrent(torrent_path, root, threads_arg, quiet):
+def _bt_budget(max_inflight_arg, piece_len, npieces):
+    """--max-inflight for a torrent check -> (bytes, window = pieces that may be in RAM at once). ValueError if bad."""
+    max_inflight = parse_size(max_inflight_arg) if max_inflight_arg else MAX_INFLIGHT_BYTES
+    if max_inflight < MIN_PIECE_SIZE:
+        raise ValueError(f"max_inflight below {MIN_PIECE_SIZE}: {max_inflight}")
+    return max_inflight, compute_window(piece_len, npieces, max_inflight)
+
+
+def _verify_torrent(torrent_path, root, threads_arg, quiet, max_inflight_arg=None):
     """Verify files under ROOT against a .torrent: v2 / hybrid here (BEP 52), v1-only in _verify_torrent_v1."""
     try:
         with open(torrent_path, 'rb') as fh:
@@ -2375,7 +2406,7 @@ def _verify_torrent(torrent_path, root, threads_arg, quiet):
         meta = _bdecode(raw)
         info = meta[b'info']
         if info.get(b'meta version') != 2:               # no v2 data: check the v1 SHA-1 pieces instead
-            return _verify_torrent_v1(torrent_path, root, info, threads_arg, quiet)
+            return _verify_torrent_v1(torrent_path, root, info, threads_arg, quiet, max_inflight_arg)
         piece_len = info[b'piece length']
         if (not isinstance(piece_len, int) or piece_len < _BT_BLOCK
                 or piece_len & (piece_len - 1)):
@@ -2400,9 +2431,11 @@ def _verify_torrent(torrent_path, root, threads_arg, quiet):
 
     try:
         threads_n = parse_threads(threads_arg)
+        max_inflight, window = _bt_budget(max_inflight_arg, piece_len, sum(-(-l // piece_len) for _, l, _ in files))
     except ValueError as e:
         _err(str(e))
         return 2
+    workers = min(threads_n, window)
 
     single = len(files) == 1 and files[0][0] == (name,)
     base = root
@@ -2443,12 +2476,16 @@ def _verify_torrent(torrent_path, root, threads_arg, quiet):
         _hdr("size", f"{Progress._fmt_size(total)}  ({total:,} bytes)")
         _hdr("piece_size", Progress._fmt_size(piece_len))
         _hdr("threads", f"{threads_n}")
+        _hdr("max_inflight", f"{Progress._fmt_size(max_inflight)}")
+        _hdr("window", f"{window}")
+        _hdr("workers", f"{workers}")
+        _hdr("peak_buffers", f"{Progress._fmt_size(window * piece_len)}")
         _hdr("hash_alg", f"{C.PURPLE}sha256 (merkle, 16 KiB leaves){C.RESET}")
 
-    prog = Progress(total, 0, piece_len, enabled=not quiet)
+    prog = Progress(total, window * piece_len, piece_len, enabled=not quiet)
     results = []
     t0 = time.monotonic()
-    ex = concurrent.futures.ThreadPoolExecutor(max_workers=threads_n)
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
     try:
         if not quiet:
             prog.start()
@@ -2457,7 +2494,7 @@ def _verify_torrent(torrent_path, root, threads_arg, quiet):
                 continue
             fpath = os.path.join(base, name) if single else os.path.join(base, *parts)
             results.append((parts, length, _bt_check_file(
-                fpath, length, proot, layer_of.get(proot), piece_len, ex, threads_n * 2, prog)))
+                fpath, length, proot, layer_of.get(proot), piece_len, ex, window, prog)))
     except KeyboardInterrupt:
         ex.shutdown(wait=False, cancel_futures=True)
         if not quiet:
@@ -2497,7 +2534,7 @@ def _bt_report(problems, results, nfiles, total, elapsed):
     return 0 if n_bad == 0 else 1
 
 
-def _verify_torrent_v1(torrent_path, root, info, threads_arg, quiet):
+def _verify_torrent_v1(torrent_path, root, info, threads_arg, quiet, max_inflight_arg=None):
     """v1 (BEP 3): SHA-1 pieces run across file borders, so a piece that touches a missing or wrong-size file cannot
     be checked, and the good files sharing it are reported UNCHECKED. BEP 47 pad files count as zeros."""
     try:
@@ -2519,9 +2556,11 @@ def _verify_torrent_v1(torrent_path, root, info, threads_arg, quiet):
         return 1
     try:
         threads_n = parse_threads(threads_arg)
+        max_inflight, window = _bt_budget(max_inflight_arg, piece_len, len(pieces) // 20)
     except ValueError as e:
         _err(str(e))
         return 2
+    workers = min(threads_n, window)
 
     base = root
     if not single:
@@ -2555,14 +2594,18 @@ def _verify_torrent_v1(torrent_path, root, info, threads_arg, quiet):
         _hdr("size", f"{Progress._fmt_size(total)}  ({total:,} bytes)")
         _hdr("piece_size", Progress._fmt_size(piece_len))
         _hdr("threads", f"{threads_n}")
+        _hdr("max_inflight", f"{Progress._fmt_size(max_inflight)}")
+        _hdr("window", f"{window}")
+        _hdr("workers", f"{workers}")
+        _hdr("peak_buffers", f"{Progress._fmt_size(window * piece_len)}")
         _hdr("hash_alg", f"{C.PURPLE}sha1 (v1 pieces){C.RESET}")
 
     bad, unchecked = {}, {}                              # file index -> piece numbers
     buf, touched, poisoned, index = bytearray(), [], False, 0
-    pending = []
-    prog = Progress(total, 0, piece_len, enabled=not quiet)
+    pending, peak = [], 0
+    prog = Progress(total, window * piece_len, piece_len, enabled=not quiet)
     t0 = time.monotonic()
-    ex = concurrent.futures.ThreadPoolExecutor(max_workers=threads_n)
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
 
     def drain_one():
         i, users, fut = pending.pop(0)
@@ -2571,13 +2614,15 @@ def _verify_torrent_v1(torrent_path, root, info, threads_arg, quiet):
                 bad.setdefault(u, []).append(i)
 
     def close_piece():
-        nonlocal buf, touched, poisoned, index
+        nonlocal buf, touched, poisoned, index, peak
         if poisoned:
             for u in touched:
                 unchecked.setdefault(u, []).append(index)
         else:
             pending.append((index, touched, ex.submit(lambda d: hashlib.sha1(d).digest(), buf)))
-            if len(pending) >= threads_n * 2:
+            peak = max(peak, len(pending))
+            prog.set_buffers(len(pending), window, peak)
+            if len(pending) >= window:                   # the next piece needs a free buffer
                 drain_one()
         buf, touched, poisoned, index = bytearray(), [], False, index + 1
 
@@ -2814,9 +2859,19 @@ def _main(argv):
         if args.source or args.manisource:
             _err("--torrent cannot be combined with --source or --manisource", 'mutually_exclusive')
             return 2
-        return _verify_torrent(args.torrent[0], args.torrent[1], args.threads, args.quiet)
+        try:
+            torrent, root = _one_path(args.torrent[0], "TORRENT"), _one_path(args.torrent[1], "ROOT")
+        except ValueError as e:
+            _err(str(e))
+            return 2
+        return _verify_torrent(torrent, root, args.threads, args.quiet, args.max_inflight)
 
     if args.manisource:
+        try:
+            args.manisource = [_one_path(args.manisource[0], "MANIFEST"), _one_path(args.manisource[1], "ROOT")]
+        except ValueError as e:
+            _err(str(e))
+            return 2
         if args.source:
             _err("--manisource and --source are mutually exclusive", 'mutually_exclusive')
             return 2
