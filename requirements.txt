@@ -1,0 +1,3 @@
+# The UDP set only (udp.py, manifest.py, glob_expand.py) and their tests. Versions are deliberately not pinned.
+# The other tools here are not covered. The Rust engine needs cargo, not pip.
+msgpack
